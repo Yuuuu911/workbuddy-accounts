@@ -1,0 +1,181 @@
+{
+  "$schema": "https://raw.githubusercontent.com/stablyai/orca/main/docs/schemas/plugins/orca-plugin.schema.json",
+  "manifestVersion": 2,
+  "id": "workbuddy-accounts",
+  "name": "CodeBuddy / WorkBuddy 账号管理（非官方）",
+  "version": "0.4.0",
+  "license": "MIT",
+  "author": {
+    "name": "Yuuuu911",
+    "url": "https://github.com/Yuuuu911"
+  },
+  "repository": "https://github.com/Yuuuu911/workbuddy-accounts",
+  "homepage": "https://github.com/Yuuuu911/workbuddy-accounts#readme",
+  "icon": "assets/icon.png",
+  "cover": {
+    "path": "assets/cover.png",
+    "alt": "极简黑白风格的 CodeBuddy / WorkBuddy 多账号管理侧边栏与左下角积分百分比"
+  },
+  "screenshots": [
+    {
+      "path": "assets/cover.png",
+      "alt": "CodeBuddy / WorkBuddy 多账号管理侧边栏与左下角状态栏演示",
+      "caption": "极简黑白侧边栏支持国内/国际双站一键登录切换、快到期优先推荐与低风控手动签到",
+      "theme": "dark"
+    }
+  ],
+  "description": "面向日常使用者的非官方 CodeBuddy / WorkBuddy 多账号管理插件。提供极简黑白侧边栏与左下角纯白余额百分比，支持国内版（codebuddy.cn）与国际版（codebuddy.ai）浏览器一键登录、多账号快到期/高余额智能切换、自动同步 Orca 原生对话与 WorkBuddy 桌面端、独立多开窗口，以及先查后签、无后台刷量的低风控纯手动单号签到。",
+  "engines": {
+    "orca": ">=1.4.300"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "workbuddy-accounts",
+        "title": "CodeBuddy 账号",
+        "icon": "bot",
+        "entry": "src/panel.html",
+        "ui": "html"
+      }
+    ],
+    "commands": [
+      {
+        "id": "workbuddy.captureCurrent",
+        "title": "WorkBuddy: Capture Current Account"
+      },
+      {
+        "id": "workbuddy.refreshCredits",
+        "title": "WorkBuddy: Refresh Credits & Expiry"
+      },
+      {
+        "id": "workbuddy.smartSwitch",
+        "title": "WorkBuddy: Switch to Best Account (Expiry / Balance)"
+      },
+      {
+        "id": "workbuddy.launch",
+        "title": "WorkBuddy: Launch or Restart Client"
+      },
+      {
+        "id": "workbuddy.refresh",
+        "title": "WorkBuddy: Refresh Local Status"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "active-account",
+        "icon": "bot",
+        "text": "--%",
+        "tone": "neutral",
+        "alignment": "left",
+        "tooltip": "CodeBuddy 剩余积分百分比（点击刷新）",
+        "command": "workbuddy.refreshCredits"
+      }
+    ],
+    "settings": [
+      {
+        "key": "authFilePath",
+        "title": "Primary Auth File Path",
+        "description": "Leave empty to auto-detect CodeBuddy CLI (~/.codebuddy/auth/Tencent-Cloud.coding-copilot.info) or WorkBuddy Desktop (workbuddy-desktop.info).",
+        "type": "string",
+        "default": "",
+        "placeholder": "自动检测 CodeBuddy CLI 与 WorkBuddy 桌面端凭据"
+      },
+      {
+        "key": "syncWorkBuddyDesktop",
+        "title": "Sync CLI Account Switch to WorkBuddy Desktop",
+        "description": "When switching a CodeBuddy CLI account, also sync credentials (without refreshToken) to WorkBuddy Desktop auth file.",
+        "type": "boolean",
+        "default": false
+      },
+      {
+        "key": "binaryPath",
+        "title": "WorkBuddy Desktop Executable Path",
+        "description": "Leave empty to auto-detect /opt/WorkBuddy/workbuddy, /usr/bin/workbuddy, or platform default.",
+        "type": "string",
+        "default": "",
+        "placeholder": "/opt/WorkBuddy/workbuddy"
+      },
+      {
+        "key": "autoRestartOnSwitch",
+        "title": "Auto-restart WorkBuddy Desktop on Switch",
+        "description": "Restart WorkBuddy Desktop automatically when switching desktop credentials (not needed for Orca native CodeBuddy Chat).",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "switchStrategy",
+        "title": "Smart Switch Priority",
+        "description": "Choose which account Smart Switch prefers when multiple accounts have remaining credits.",
+        "type": "string",
+        "default": "expiring-soonest",
+        "enum": [
+          "expiring-soonest",
+          "highest-balance"
+        ],
+        "enumLabels": [
+          "优先消耗最快到期的套餐 (Expiring soonest first)",
+          "优先使用剩余积分最多的账号 (Highest balance first)"
+        ]
+      },
+      {
+        "key": "lowBalanceThreshold",
+        "title": "Low Balance Switch Threshold",
+        "description": "Accounts with remaining credits at or below this number are treated as low/exhausted for status warnings and auto-switch.",
+        "type": "number",
+        "default": 20,
+        "minimum": 0
+      },
+      {
+        "key": "autoSwitchOnLowOrExpired",
+        "title": "Auto-switch When Current Account Runs Out or Expires",
+        "description": "Opt-in: automatically switch to the recommended account when a credit refresh detects the active account is exhausted or expired.",
+        "type": "boolean",
+        "default": false
+      },
+      {
+        "key": "creditsRefreshMinutes",
+        "title": "Read-only Credit Refresh Interval (Minutes)",
+        "description": "Low-frequency read-only billing query interval to avoid risk control. Set 0 for manual refresh only.",
+        "type": "integer",
+        "default": 30,
+        "enum": [
+          0,
+          15,
+          30,
+          60
+        ],
+        "enumLabels": [
+          "仅手动刷新 (0 分钟)",
+          "每 15 分钟",
+          "每 30 分钟 (推荐)",
+          "每 60 分钟"
+        ]
+      },
+      {
+        "key": "profilesDir",
+        "title": "Isolated Profiles Directory",
+        "description": "Directory used to store isolated WorkBuddy profile folders (and 0600 snapshot fallback when OS keyring is unavailable).",
+        "type": "string",
+        "default": "",
+        "placeholder": "~/.config/orca-workbuddy-profiles"
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "storage:own"
+    },
+    {
+      "kind": "secrets:own"
+    },
+    {
+      "kind": "settings:own"
+    },
+    {
+      "kind": "notifications:show"
+    }
+  ]
+}

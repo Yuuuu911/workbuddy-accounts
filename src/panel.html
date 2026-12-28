@@ -1,0 +1,368 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>CodeBuddy 账号</title>
+    <link rel="stylesheet" href="./panel.css" />
+  </head>
+  <body>
+    <div id="app" class="app">
+      <!-- Top Header -->
+      <header class="topbar">
+        <div class="topbar-title" id="topbar-title-area">
+          <div class="brand-row">
+            <span class="brand-dot" id="brand-dot" aria-hidden="true"></span>
+            <h1 id="page-title">CodeBuddy</h1>
+          </div>
+          <p class="topbar-sub" id="topbar-sub">加载中…</p>
+        </div>
+
+        <div class="topbar-actions" id="topbar-actions-main">
+          <div class="add-menu-wrap">
+            <button
+              id="btn-add-account"
+              class="btn-pill-primary"
+              type="button"
+              aria-haspopup="menu"
+              aria-expanded="false"
+              title="选择国内版或国际版登录新账号"
+            >
+              <svg viewBox="0 0 24 24" aria-hidden="true">
+                <path d="M12 5v14M5 12h14" />
+              </svg>
+              <span>添加账号</span>
+              <svg class="caret-icon" viewBox="0 0 24 24" aria-hidden="true">
+                <path d="M6 9l6 6 6-6" />
+              </svg>
+            </button>
+            <div id="add-account-menu" class="menu-popover add-popover" role="menu" hidden>
+              <button
+                id="btn-add-cn"
+                class="site-menu-item"
+                type="button"
+                role="menuitem"
+              >
+                <span class="site-menu-title">国内版</span>
+                <span class="site-menu-host">codebuddy.cn</span>
+              </button>
+              <button
+                id="btn-add-intl"
+                class="site-menu-item"
+                type="button"
+                role="menuitem"
+              >
+                <span class="site-menu-title">国际版</span>
+                <span class="site-menu-host">codebuddy.ai</span>
+              </button>
+            </div>
+          </div>
+          <button
+            id="btn-refresh"
+            class="icon-btn"
+            type="button"
+            aria-label="刷新积分"
+            title="刷新全部账号积分与到期时间"
+          >
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+              <path d="M21 3v6h-6" />
+            </svg>
+          </button>
+          <button
+            id="btn-open-settings"
+            class="icon-btn"
+            type="button"
+            aria-label="设置与更多"
+            title="设置、桌面端同步与多开"
+          >
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <circle cx="12" cy="12" r="3" />
+              <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+            </svg>
+          </button>
+        </div>
+
+        <div class="topbar-actions" id="topbar-actions-settings" hidden>
+          <button id="btn-back-main" class="btn-ghost-sm" type="button">
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M15 18l-6-6 6-6" />
+            </svg>
+            <span>返回</span>
+          </button>
+        </div>
+      </header>
+
+      <!-- Main Accounts View -->
+      <main id="view-main" class="view">
+        <!-- Loading Skeleton -->
+        <section id="loading-skeleton" class="skeleton-wrap" aria-label="加载中">
+          <div class="skeleton-card">
+            <div class="sk-line sk-w-40"></div>
+            <div class="sk-line sk-h-lg sk-w-60"></div>
+            <div class="sk-line sk-h-bar sk-w-100"></div>
+            <div class="sk-line sk-w-70"></div>
+          </div>
+          <div class="skeleton-row"></div>
+          <div class="skeleton-row"></div>
+        </section>
+
+        <!-- Error State -->
+        <section id="error-view" class="empty-card" hidden>
+          <div class="empty-icon is-danger" aria-hidden="true">
+            <svg viewBox="0 0 24 24">
+              <circle cx="12" cy="12" r="10" />
+              <path d="M12 8v4M12 16h.01" />
+            </svg>
+          </div>
+          <h2 class="empty-title">暂时无法获取状态</h2>
+          <p class="empty-desc" id="error-desc">请稍后重试，或检查插件是否正常运行。</p>
+          <button id="btn-retry" class="btn primary" type="button">重新加载</button>
+        </section>
+
+        <!-- Live Content -->
+        <div id="main-content" class="stack" hidden>
+          <!-- Pending Browser OAuth Banner -->
+          <section id="oauth-banner" class="banner banner-accent" hidden>
+            <div class="banner-body">
+              <div class="banner-head">
+                <span class="pulse-dot" aria-hidden="true"></span>
+                <strong id="oauth-title">等待浏览器完成登录…</strong>
+              </div>
+              <p class="banner-text">
+                若浏览器自动登录了已有账号，请点击「复制链接」并在无痕/隐私窗口打开以登录新账号。
+              </p>
+            </div>
+            <div class="banner-actions">
+              <button id="btn-oauth-open" class="btn primary small" type="button">
+                打开授权页
+              </button>
+              <button id="btn-oauth-copy" class="btn small" type="button">
+                复制链接
+              </button>
+              <button id="btn-oauth-cancel" class="btn ghost small" type="button">
+                取消
+              </button>
+            </div>
+          </section>
+
+          <!-- Smart Switch Recommendation Banner -->
+          <section id="rec-banner" class="banner" hidden>
+            <div class="banner-body">
+              <div class="banner-head">
+                <svg class="banner-icon" viewBox="0 0 24 24" aria-hidden="true">
+                  <path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z" />
+                </svg>
+                <strong id="rec-title">建议切换账号</strong>
+              </div>
+              <p class="banner-text" id="rec-reason"></p>
+            </div>
+            <div class="banner-actions">
+              <button id="btn-smart-switch" class="btn primary small" type="button">
+                一键切换
+              </button>
+            </div>
+          </section>
+
+          <!-- Unsaved Local Login Prompt -->
+          <section id="unsaved-banner" class="banner banner-subtle" hidden>
+            <div class="banner-body">
+              <div class="banner-head">
+                <strong id="unsaved-title">发现本机已登录账号</strong>
+              </div>
+              <p class="banner-text" id="unsaved-desc"></p>
+            </div>
+            <div class="banner-actions">
+              <button id="btn-save-unsaved" class="btn primary small" type="button">
+                保存账号
+              </button>
+            </div>
+          </section>
+
+          <!-- Active Account Hero Card -->
+          <section id="hero-section" aria-label="当前使用中的账号"></section>
+
+          <!-- Empty Welcome State (no accounts and not logged in) -->
+          <section id="welcome-section" class="empty-card" hidden>
+            <div class="empty-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24">
+                <path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2" />
+                <circle cx="12" cy="7" r="4" />
+              </svg>
+            </div>
+            <h2 class="empty-title">开始管理你的账号</h2>
+            <p class="empty-desc">
+              一键登录 CodeBuddy，自动查看剩余积分与套餐到期日，支持多账号快捷切换。
+            </p>
+            <div class="empty-actions">
+              <div class="empty-btn-row">
+                <button id="btn-welcome-login-cn" class="btn primary" type="button">
+                  国内版登录
+                </button>
+                <button id="btn-welcome-login-intl" class="btn" type="button">
+                  国际版登录
+                </button>
+              </div>
+              <button id="btn-welcome-desktop" class="btn ghost small" type="button" hidden>
+                启动 WorkBuddy 桌面端
+              </button>
+            </div>
+          </section>
+
+          <!-- Saved Accounts List -->
+          <section id="accounts-section" class="section-block" hidden>
+            <div class="section-header">
+              <span class="section-label" id="accounts-section-label">全部账号</span>
+              <span class="section-meta" id="accounts-section-meta"></span>
+            </div>
+            <div id="accounts-list" class="account-list"></div>
+          </section>
+        </div>
+      </main>
+
+      <!-- Settings & Tools View -->
+      <main id="view-settings" class="view" hidden>
+        <div class="stack">
+          <!-- Smart Switch Preferences -->
+          <section class="settings-group">
+            <h2 class="group-title">切号偏好</h2>
+            <div class="settings-card">
+              <div class="setting-row-col">
+                <div class="setting-info">
+                  <span class="setting-name">优先推荐策略</span>
+                  <span class="setting-hint">决定系统优先推荐切换到哪个账号</span>
+                </div>
+                <div class="segmented" role="radiogroup" aria-label="优先推荐策略">
+                  <button
+                    type="button"
+                    class="seg-btn"
+                    id="seg-expiring"
+                    data-strategy="expiring-soonest"
+                  >
+                    快到期优先
+                  </button>
+                  <button
+                    type="button"
+                    class="seg-btn"
+                    id="seg-balance"
+                    data-strategy="highest-balance"
+                  >
+                    余额最多优先
+                  </button>
+                </div>
+              </div>
+
+              <div class="setting-divider"></div>
+
+              <label class="setting-row">
+                <div class="setting-info">
+                  <span class="setting-name">余额不足时自动切号</span>
+                  <span class="setting-hint" id="hint-auto-switch">
+                    余额 ≤ 20 或到期时自动切到推荐账号
+                  </span>
+                </div>
+                <input id="toggle-auto-switch" type="checkbox" class="toggle" />
+              </label>
+            </div>
+          </section>
+
+          <!-- Desktop Sync & Controls -->
+          <section class="settings-group">
+            <h2 class="group-title">WorkBuddy 桌面端联动</h2>
+            <div class="settings-card">
+              <label class="setting-row">
+                <div class="setting-info">
+                  <span class="setting-name">切号时同步给桌面端</span>
+                  <span class="setting-hint">切换账号后同时更新 WorkBuddy 桌面端登录态</span>
+                </div>
+                <input id="toggle-sync-desktop" type="checkbox" class="toggle" />
+              </label>
+
+              <div class="setting-divider"></div>
+
+              <label class="setting-row">
+                <div class="setting-info">
+                  <span class="setting-name">切号后自动重启桌面端</span>
+                  <span class="setting-hint">让 WorkBuddy 桌面端立即加载新账号</span>
+                </div>
+                <input id="toggle-auto-restart" type="checkbox" class="toggle" />
+              </label>
+
+              <div class="setting-divider"></div>
+
+              <div class="setting-actions-row">
+                <button id="btn-launch-desktop" class="btn small" type="button">
+                  启动桌面端
+                </button>
+                <button id="btn-capture-manual" class="btn small" type="button">
+                  同步本机登录态
+                </button>
+                <button id="btn-prepare-new" class="btn ghost small" type="button">
+                  切出桌面登录
+                </button>
+              </div>
+            </div>
+          </section>
+
+          <!-- Multi-Window Profiles -->
+          <section class="settings-group">
+            <div class="group-header-row">
+              <h2 class="group-title">独立多开窗口</h2>
+              <button id="btn-new-profile" class="btn-link" type="button">
+                + 新建窗口
+              </button>
+            </div>
+            <div class="settings-card">
+              <p class="card-intro">
+                为不同账号创建独立的 WorkBuddy 桌面端空间，可同时多开且聊天记录互不干扰。
+              </p>
+              <div id="profiles-list" class="profiles-list"></div>
+            </div>
+          </section>
+
+          <!-- Collapsible Diagnostics (hidden from normal users by default) -->
+          <details class="diag-details">
+            <summary class="diag-summary">
+              <span>高级与诊断信息</span>
+              <svg viewBox="0 0 24 24" aria-hidden="true">
+                <path d="M6 9l6 6 6-6" />
+              </svg>
+            </summary>
+            <div class="diag-body" id="diag-body"></div>
+          </details>
+        </div>
+      </main>
+
+      <!-- Floating Toast Notification -->
+      <div id="toast" class="toast" role="status" aria-live="polite" hidden>
+        <span id="toast-dot" class="toast-dot" aria-hidden="true"></span>
+        <span id="toast-text" class="toast-text"></span>
+        <button id="toast-close" class="toast-close" type="button" aria-label="关闭">×</button>
+      </div>
+
+      <!-- Modal Sheet for Secondary Actions -->
+      <div id="modal-backdrop" class="modal-backdrop" hidden>
+        <div
+          id="modal-dialog"
+          class="modal-dialog"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="modal-title"
+        >
+          <div class="modal-header">
+            <h3 id="modal-title" class="modal-title"></h3>
+            <button id="modal-close" class="icon-btn-sm" type="button" aria-label="关闭">
+              <svg viewBox="0 0 24 24" aria-hidden="true">
+                <path d="M18 6 6 18M6 6l12 12" />
+              </svg>
+            </button>
+          </div>
+          <div id="modal-body" class="modal-body"></div>
+          <div id="modal-footer" class="modal-footer"></div>
+        </div>
+      </div>
+    </div>
+
+    <script type="module" src="./panel.js"></script>
+  </body>
+</html>

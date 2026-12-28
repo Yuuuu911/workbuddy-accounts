@@ -1,0 +1,8 @@
+node_modules/
+.orca/
+*.log
+*.orca-bak
+*.tar.gz
+*.zip
+.DS_Store
+Thumbs.db
