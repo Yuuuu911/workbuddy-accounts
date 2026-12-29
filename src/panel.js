@@ -1450,7 +1450,9 @@ el.btnOauthCopy.addEventListener('click', async () => {
   if (!url) return
   const ok = await copyText(url)
   showToast(
-    ok ? '已复制授权链接，请粘贴到浏览器无痕窗口登录新账号' : '复制失败，请点击「打开授权页」后手动复制地址栏',
+    ok
+      ? '已复制授权链接，请粘贴到无痕窗口登录，成功后直接关闭窗口（勿点网页退出）'
+      : '复制失败，请点击「打开授权页」后手动复制地址栏',
     ok ? 'success' : 'danger'
   )
 })

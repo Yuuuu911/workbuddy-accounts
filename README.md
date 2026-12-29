@@ -15,7 +15,7 @@
 ### 2. 国内版 & 国际版双站无缝登录与切号
 - 点击右上角 **「+ 添加账号 ▾」** 可直接选择 **国内版（`codebuddy.cn`）** 或 **国际版（`codebuddy.ai`）** 浏览器 OAuth 登录。
 - 等待授权时支持一键 **「复制链接」** 到浏览器无痕/隐私窗口，方便连续添加多个同站账号而不受浏览器 Cookie 串号影响。
-- **自动同步 Orca 原生 CodeBuddy 对话**：登录或切换账号时，自动写入官方 CLI 凭据并同步 `~/.codebuddy/settings.json` 的 `endpoint` 与 `CODEBUDDY_INTERNET_ENVIRONMENT`（国内 `internal` / 国际 `external`），切换国内/国际账号后新建对话即生效，避免 `401` 端点不匹配。
+- **自动同步 Orca 原生 CodeBuddy 对话**：登录或切换账号时，自动写入官方 CLI 凭据并同步 `~/.codebuddy/settings.json` 的 `endpoint` 与 `CODEBUDDY_INTERNET_ENVIRONMENT`（国内 `internal` / 国际 `external`），切换国内/国际账号后新建对话即生效，避免 `401` 端点不匹配；切号与自动续期时会双向同步最新凭据，防止切回账号时恢复旧快照。
 - **直连优先 + 自动代理回退**：避免本地代理节点异常转发 `codebuddy.ai` 导致超时卡死，同时在纯代理网络环境下仍可自动回退系统代理。
 
 ### 3. 低风控克制设计（只读余额 + 纯手动单号签到）
@@ -57,6 +57,31 @@ npm install -g @tencent-ai/codebuddy-code
 ```
 
 之后在右侧 **CodeBuddy 账号** 面板登录或切换账号，新开 CodeBuddy 对话即可直接使用。
+
+---
+
+## 多账号防掉登录与代理直连建议
+
+### 1. 多账号授权请用浏览器无痕窗口，切勿在网页里点「退出登录」
+- CodeBuddy 网页 OAuth 签发给 CLI 的 Token 与浏览器网页登录态共享同一个服务端会话（`sid`）。
+- 如果在同一个普通浏览器里先登录账号 A，随后为了登录账号 B 在网页上点击了**「退出登录」**，服务端会立即吊销账号 A 的会话（后续请求返回 `401 Session has been revoked, please login again`）。
+- **推荐流程**：
+  1. 在插件中点击「添加账号」后，点击 **「复制链接」** 并粘贴到浏览器**无痕/隐私窗口**完成账号 A 登录。
+  2. 插件提示保存成功后，**直接关闭无痕窗口**（不要点网页里的「退出登录」）。
+  3. 添加账号 B 时再新开一个无痕窗口重复操作，使每个账号拥有独立会话、互不吊销。
+
+### 2. 国内版账号建议将国内官方域名加入 `NO_PROXY` 绕过本地代理
+- 如果本机配置了全局 `HTTP_PROXY` / `HTTPS_PROXY`，国内站流量经代理转发容易出现 `ECONNRESET` 或触发 CLI 自动回源到备用域名 `wb.tencentbuddy.com`。
+- 建议在 `~/.codebuddy/settings.json` 的 `env`（以及本机 Shell 的 `NO_PROXY` / `no_proxy`）中放行国内官方域名，同时保留国际版 `codebuddy.ai` / `workbuddy.ai` 正常走代理：
+
+```json
+{
+  "env": {
+    "NO_PROXY": "localhost,127.0.0.1,::1,codebuddy.cn,.codebuddy.cn,workbuddy.cn,.workbuddy.cn,copilot.tencent.com,.copilot.tencent.com,wb.tencentbuddy.com,.tencentbuddy.com",
+    "no_proxy": "localhost,127.0.0.1,::1,codebuddy.cn,.codebuddy.cn,workbuddy.cn,.workbuddy.cn,copilot.tencent.com,.copilot.tencent.com,wb.tencentbuddy.com,.tencentbuddy.com"
+  }
+}
+```
 
 ---
 
