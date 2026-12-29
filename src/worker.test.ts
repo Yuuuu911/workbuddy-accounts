@@ -706,3 +706,783 @@ test('performs safe manual check-in once per day, refreshes credits, and aborts 
   assert.deepEqual(worker.refusals, [])
   await worker.deactivate()
 })
+
+test('syncs renewed tokens back to snapshot and active CLI auth file so switching never restores stale credentials', async () => {
+  const ctx = makeTempEnv()
+  main.setFsEnvForTesting(ctx.fsEnv)
+
+  const cliAuthFile = path.join(
+    ctx.root,
+    '.local',
+    'share',
+    'CodeBuddyExtension',
+    'Data',
+    'Public',
+    'auth',
+    'Tencent-Cloud.coding-copilot.info'
+  )
+  fs.mkdirSync(path.dirname(cliAuthFile), { recursive: true })
+
+  const now = Date.now()
+  const payloadA = JSON.stringify({
+    auth: {
+      accessToken: 'jwt-a-old-token-111111',
+      refreshToken: 'ref-a-old-token-111111',
+      domain: 'www.codebuddy.cn',
+      expiresAt: now + 60_000,
+      lastRefreshTime: now - 60_000
+    },
+    account: { uid: 'uid-sync-a', nickname: 'Alice' }
+  })
+  const payloadB = JSON.stringify({
+    auth: {
+      accessToken: 'jwt-b-valid-token-222222',
+      refreshToken: 'ref-b-valid-token-222222',
+      domain: 'www.codebuddy.cn',
+      expiresAt: now + 3_600_000,
+      lastRefreshTime: now
+    },
+    account: { uid: 'uid-sync-b', nickname: 'Bob' }
+  })
+
+  let expireA = false
+  let refreshCalls = 0
+  main.setFetchForTesting((async (input: string | URL | Request, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+    const headers = (init?.headers ?? {}) as Record<string, string>
+    const auth = headers.authorization || headers.Authorization || ''
+    const token = auth.replace(/^Bearer\s+/i, '')
+
+    if (url.includes('/v2/plugin/auth/token/refresh')) {
+      refreshCalls += 1
+      assert.equal(headers['X-Refresh-Token'], 'ref-a-old-token-111111')
+      return new Response(
+        JSON.stringify({
+          code: 0,
+          data: {
+            accessToken: 'jwt-a-new-token-999999',
+            refreshToken: 'ref-a-new-token-999999',
+            expiresIn: 7200,
+            domain: 'www.codebuddy.cn'
+          }
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      )
+    }
+    if (url.includes('/billing/meter/get-user-resource')) {
+      if (token === 'jwt-a-old-token-111111' && expireA) {
+        return new Response('{}', { status: 401 })
+      }
+      const remain = token === 'jwt-b-valid-token-222222' ? '400' : '750'
+      return new Response(
+        JSON.stringify({
+          data: {
+            Response: {
+              Data: {
+                Accounts: [
+                  {
+                    PackageCode: 'TCACA_code_008_cfWoLwvjU4',
+                    PackageName: '月度积分',
+                    CycleCapacityRemainPrecise: remain,
+                    CycleCapacitySizePrecise: '1000',
+                    CycleEndTime: now + 10 * 24 * 60 * 60 * 1000
+                  }
+                ]
+              }
+            }
+          }
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      )
+    }
+    throw new Error(`Unexpected URL: ${url}`)
+  }) as FetchImpl)
+
+  const host = mockHost({
+    settings: {
+      authFilePath: '',
+      binaryPath: ctx.fakeBin,
+      autoRestartOnSwitch: false,
+      creditsRefreshMinutes: 0,
+      profilesDir: path.join(ctx.root, 'profiles')
+    },
+    results: {
+      'secrets.protection': { status: 'os-keyring' }
+    }
+  })
+
+  const worker = await mountWorker(main, { host })
+
+  fs.writeFileSync(cliAuthFile, payloadB, 'utf8')
+  const capB = await worker.request('wb.capture', { label: 'Bob' })
+
+  fs.writeFileSync(cliAuthFile, payloadA, 'utf8')
+  const capA = await worker.request('wb.capture', { label: 'Alice' })
+
+  // Old token expires -> plugin refreshes A and updates BOTH live disk file and stored snapshot.
+  expireA = true
+  const refreshed = await worker.request('wb.credits.refresh', { accountId: capA.account.id })
+  assert.equal(refreshCalls, 1)
+  const accA = refreshed.state.accounts.find((a) => a.id === capA.account.id)!
+  assert.equal(accA.credits?.status, 'ok')
+  assert.equal(accA.credits?.remainingCredits, 750)
+
+  const liveAfterRefresh = JSON.parse(fs.readFileSync(cliAuthFile, 'utf8'))
+  assert.equal(liveAfterRefresh.auth.accessToken, 'jwt-a-new-token-999999')
+  assert.equal(liveAfterRefresh.auth.refreshToken, 'ref-a-new-token-999999')
+
+  // Switch away to B, then switch back to A -> A must still restore the NEW tokens, not the stale ones.
+  await worker.request('wb.switch', { accountId: capB.account.id })
+  const liveOnB = JSON.parse(fs.readFileSync(cliAuthFile, 'utf8'))
+  assert.equal(liveOnB.auth.accessToken, 'jwt-b-valid-token-222222')
+
+  await worker.request('wb.switch', { accountId: capA.account.id })
+  const liveBackOnA = JSON.parse(fs.readFileSync(cliAuthFile, 'utf8'))
+  assert.equal(liveBackOnA.auth.accessToken, 'jwt-a-new-token-999999')
+  assert.equal(liveBackOnA.auth.refreshToken, 'ref-a-new-token-999999')
+
+  assert.deepEqual(worker.refusals, [])
+  await worker.deactivate()
+})
+
+test('preserves CLI self-refreshed credentials before switching away and adopts them before querying credits', async () => {
+  const ctx = makeTempEnv()
+  main.setFsEnvForTesting(ctx.fsEnv)
+
+  const cliAuthFile = path.join(
+    ctx.root,
+    '.local',
+    'share',
+    'CodeBuddyExtension',
+    'Data',
+    'Public',
+    'auth',
+    'Tencent-Cloud.coding-copilot.info'
+  )
+  fs.mkdirSync(path.dirname(cliAuthFile), { recursive: true })
+
+  const baseTime = Date.now()
+  const payloadAInitial = JSON.stringify({
+    auth: {
+      accessToken: 'jwt-a-cli-v1-11111111',
+      refreshToken: 'ref-a-cli-v1-11111111',
+      domain: 'www.codebuddy.cn',
+      expiresAt: baseTime + 60_000,
+      lastRefreshTime: baseTime
+    },
+    account: { uid: 'uid-cli-self-a', nickname: 'Alice' }
+  })
+  const payloadACliRefreshed = JSON.stringify({
+    auth: {
+      accessToken: 'jwt-a-cli-v2-22222222',
+      refreshToken: 'ref-a-cli-v2-22222222',
+      domain: 'www.codebuddy.cn',
+      expiresAt: baseTime + 7_200_000,
+      lastRefreshTime: baseTime + 120_000
+    },
+    account: { uid: 'uid-cli-self-a', nickname: 'Alice' }
+  })
+  const payloadB = JSON.stringify({
+    auth: {
+      accessToken: 'jwt-b-cli-v1-33333333',
+      refreshToken: 'ref-b-cli-v1-33333333',
+      domain: 'www.codebuddy.cn',
+      expiresAt: baseTime + 7_200_000,
+      lastRefreshTime: baseTime
+    },
+    account: { uid: 'uid-cli-self-b', nickname: 'Bob' }
+  })
+
+  const seenTokens: string[] = []
+  let refreshCalls = 0
+  main.setFetchForTesting((async (input: string | URL | Request, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+    const headers = (init?.headers ?? {}) as Record<string, string>
+    const token = (headers.authorization || headers.Authorization || '').replace(/^Bearer\s+/i, '')
+    if (url.includes('/v2/plugin/auth/token/refresh')) {
+      refreshCalls += 1
+      return new Response('{}', { status: 500 })
+    }
+    if (url.includes('/billing/meter/get-user-resource')) {
+      seenTokens.push(token)
+      if (token === 'jwt-a-cli-v1-11111111' && seenTokens.length > 2) {
+        return new Response('{}', { status: 401 })
+      }
+      return new Response(
+        JSON.stringify({
+          data: {
+            Response: {
+              Data: {
+                Accounts: [
+                  {
+                    PackageCode: 'TCACA_code_008_cfWoLwvjU4',
+                    PackageName: '月度积分',
+                    CycleCapacityRemainPrecise: '888',
+                    CycleCapacitySizePrecise: '1000',
+                    CycleEndTime: baseTime + 10 * 24 * 60 * 60 * 1000
+                  }
+                ]
+              }
+            }
+          }
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      )
+    }
+    throw new Error(`Unexpected URL: ${url}`)
+  }) as FetchImpl)
+
+  const host = mockHost({
+    settings: {
+      authFilePath: '',
+      binaryPath: ctx.fakeBin,
+      autoRestartOnSwitch: false,
+      creditsRefreshMinutes: 0,
+      profilesDir: path.join(ctx.root, 'profiles')
+    },
+    results: {
+      'secrets.protection': { status: 'os-keyring' }
+    }
+  })
+
+  const worker = await mountWorker(main, { host })
+
+  fs.writeFileSync(cliAuthFile, payloadB, 'utf8')
+  const capB = await worker.request('wb.capture', { label: 'Bob' })
+
+  fs.writeFileSync(cliAuthFile, payloadAInitial, 'utf8')
+  const capA = await worker.request('wb.capture', { label: 'Alice' })
+
+  // Simulate CodeBuddy CLI refreshing Alice's file on disk on its own.
+  fs.writeFileSync(cliAuthFile, payloadACliRefreshed, 'utf8')
+
+  // Switch away to Bob -> must save Alice's v2 CLI credentials into Alice's snapshot first.
+  await worker.request('wb.switch', { accountId: capB.account.id })
+  assert.equal(JSON.parse(fs.readFileSync(cliAuthFile, 'utf8')).auth.accessToken, 'jwt-b-cli-v1-33333333')
+
+  // Switch back to Alice -> must restore Alice's v2 CLI credentials (not v1!).
+  await worker.request('wb.switch', { accountId: capA.account.id })
+  const restoredA = JSON.parse(fs.readFileSync(cliAuthFile, 'utf8'))
+  assert.equal(restoredA.auth.accessToken, 'jwt-a-cli-v2-22222222')
+  assert.equal(restoredA.auth.refreshToken, 'ref-a-cli-v2-22222222')
+
+  // Querying credits uses v2 directly without hitting /auth/token/refresh.
+  seenTokens.length = 0
+  const refreshed = await worker.request('wb.credits.refresh', { accountId: capA.account.id })
+  assert.equal(refreshed.state.accounts.find((a) => a.id === capA.account.id)?.credits?.status, 'ok')
+  assert.deepEqual(seenTokens, ['jwt-a-cli-v2-22222222'])
+  assert.equal(refreshCalls, 0)
+
+  // Writing an older stale file on disk must NOT downgrade the newer v2 snapshot.
+  fs.writeFileSync(cliAuthFile, payloadAInitial, 'utf8')
+  await worker.request('wb.switch', { accountId: capB.account.id })
+  await worker.request('wb.switch', { accountId: capA.account.id })
+  const afterStaleAttempt = JSON.parse(fs.readFileSync(cliAuthFile, 'utf8'))
+  assert.equal(afterStaleAttempt.auth.accessToken, 'jwt-a-cli-v2-22222222')
+
+  assert.deepEqual(worker.refusals, [])
+  await worker.deactivate()
+})
+
+test('deduplicates concurrent token refreshes for the same account into a single refresh request', async () => {
+  const ctx = makeTempEnv()
+  main.setFsEnvForTesting(ctx.fsEnv)
+
+  const cliAuthFile = path.join(
+    ctx.root,
+    '.local',
+    'share',
+    'CodeBuddyExtension',
+    'Data',
+    'Public',
+    'auth',
+    'Tencent-Cloud.coding-copilot.info'
+  )
+  fs.mkdirSync(path.dirname(cliAuthFile), { recursive: true })
+  fs.writeFileSync(
+    cliAuthFile,
+    JSON.stringify({
+      auth: {
+        accessToken: 'jwt-concurrent-old-111111',
+        refreshToken: 'ref-concurrent-old-111111',
+        domain: 'www.codebuddy.cn'
+      },
+      account: { uid: 'uid-concurrent-a', nickname: 'Alice' }
+    }),
+    'utf8'
+  )
+
+  let expireOld = false
+  let refreshCalls = 0
+  let releaseRefresh!: () => void
+  const refreshGate = new Promise<void>((resolve) => {
+    releaseRefresh = resolve
+  })
+  let refreshStarted!: () => void
+  const refreshStartedPromise = new Promise<void>((resolve) => {
+    refreshStarted = resolve
+  })
+
+  main.setFetchForTesting((async (input: string | URL | Request, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+    const headers = (init?.headers ?? {}) as Record<string, string>
+    const token = (headers.authorization || headers.Authorization || '').replace(/^Bearer\s+/i, '')
+
+    if (url.includes('/v2/plugin/auth/token/refresh')) {
+      refreshCalls += 1
+      if (refreshCalls === 1) refreshStarted()
+      await refreshGate
+      return new Response(
+        JSON.stringify({
+          code: 0,
+          data: {
+            accessToken: 'jwt-concurrent-new-222222',
+            refreshToken: 'ref-concurrent-new-222222',
+            expiresIn: 3600,
+            domain: 'www.codebuddy.cn'
+          }
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      )
+    }
+    if (url.includes('/billing/meter/get-user-resource')) {
+      if (token === 'jwt-concurrent-old-111111' && expireOld) {
+        return new Response('{}', { status: 401 })
+      }
+      return new Response(
+        JSON.stringify({
+          data: {
+            Response: {
+              Data: {
+                Accounts: [
+                  {
+                    PackageCode: 'TCACA_code_008_cfWoLwvjU4',
+                    PackageName: '月度积分',
+                    CycleCapacityRemainPrecise: '640',
+                    CycleCapacitySizePrecise: '1000',
+                    CycleEndTime: Date.now() + 8 * 24 * 60 * 60 * 1000
+                  }
+                ]
+              }
+            }
+          }
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      )
+    }
+    throw new Error(`Unexpected URL: ${url}`)
+  }) as FetchImpl)
+
+  const host = mockHost({
+    settings: {
+      authFilePath: '',
+      binaryPath: ctx.fakeBin,
+      creditsRefreshMinutes: 0,
+      profilesDir: path.join(ctx.root, 'profiles')
+    },
+    results: {
+      'secrets.protection': { status: 'os-keyring' }
+    }
+  })
+
+  const worker = await mountWorker(main, { host })
+  const cap = await worker.request('wb.capture', { label: 'Alice' })
+
+  expireOld = true
+  const p1 = worker.request('wb.credits.refresh', { accountId: cap.account.id })
+  const p2 = worker.request('wb.credits.refresh', { accountId: cap.account.id })
+  await refreshStartedPromise
+  await new Promise((r) => setTimeout(r, 20))
+  releaseRefresh()
+
+  const [r1, r2] = await Promise.all([p1, p2])
+  assert.equal(refreshCalls, 1)
+  assert.equal(r1.state.accounts[0].credits?.remainingCredits, 640)
+  assert.equal(r2.state.accounts[0].credits?.remainingCredits, 640)
+  assert.equal(JSON.parse(fs.readFileSync(cliAuthFile, 'utf8')).auth.accessToken, 'jwt-concurrent-new-222222')
+
+  assert.deepEqual(worker.refusals, [])
+  await worker.deactivate()
+})
+
+test('does not resurrect deleted account or its secrets when an in-flight token refresh resolves after deletion', async () => {
+  const ctx = makeTempEnv()
+  main.setFsEnvForTesting(ctx.fsEnv)
+
+  const cliAuthFile = path.join(
+    ctx.root,
+    '.local',
+    'share',
+    'CodeBuddyExtension',
+    'Data',
+    'Public',
+    'auth',
+    'Tencent-Cloud.coding-copilot.info'
+  )
+  fs.mkdirSync(path.dirname(cliAuthFile), { recursive: true })
+
+  const payloadA = JSON.stringify({
+    auth: {
+      accessToken: 'jwt-del-a-old-11111111',
+      refreshToken: 'ref-del-a-old-11111111',
+      domain: 'www.codebuddy.cn'
+    },
+    account: { uid: 'uid-del-a', nickname: 'Alice' }
+  })
+  const payloadB = JSON.stringify({
+    auth: {
+      accessToken: 'jwt-del-b-valid-222222',
+      refreshToken: 'ref-del-b-valid-222222',
+      domain: 'www.codebuddy.cn'
+    },
+    account: { uid: 'uid-del-b', nickname: 'Bob' }
+  })
+
+  let expireA = false
+  let releaseRefresh!: () => void
+  const refreshGate = new Promise<void>((resolve) => {
+    releaseRefresh = resolve
+  })
+  let refreshStarted!: () => void
+  const refreshStartedPromise = new Promise<void>((resolve) => {
+    refreshStarted = resolve
+  })
+
+  main.setFetchForTesting((async (input: string | URL | Request, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+    const headers = (init?.headers ?? {}) as Record<string, string>
+    const token = (headers.authorization || headers.Authorization || '').replace(/^Bearer\s+/i, '')
+
+    if (url.includes('/v2/plugin/auth/token/refresh')) {
+      refreshStarted()
+      await refreshGate
+      return new Response(
+        JSON.stringify({
+          code: 0,
+          data: {
+            accessToken: 'jwt-del-a-late-999999',
+            refreshToken: 'ref-del-a-late-999999',
+            expiresIn: 3600,
+            domain: 'www.codebuddy.cn'
+          }
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      )
+    }
+    if (url.includes('/billing/meter/get-user-resource')) {
+      if (token === 'jwt-del-a-old-11111111' && expireA) {
+        return new Response('{}', { status: 401 })
+      }
+      return new Response(
+        JSON.stringify({
+          data: {
+            Response: {
+              Data: {
+                Accounts: [
+                  {
+                    PackageCode: 'TCACA_code_008_cfWoLwvjU4',
+                    PackageName: '月度积分',
+                    CycleCapacityRemainPrecise: '500',
+                    CycleCapacitySizePrecise: '1000',
+                    CycleEndTime: Date.now() + 8 * 24 * 60 * 60 * 1000
+                  }
+                ]
+              }
+            }
+          }
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      )
+    }
+    throw new Error(`Unexpected URL: ${url}`)
+  }) as FetchImpl)
+
+  const profilesDir = path.join(ctx.root, 'profiles')
+  const host = mockHost({
+    settings: {
+      authFilePath: '',
+      binaryPath: ctx.fakeBin,
+      creditsRefreshMinutes: 0,
+      profilesDir
+    },
+    results: {
+      'secrets.protection': { status: 'unavailable' }
+    }
+  })
+
+  const worker = await mountWorker(main, { host })
+
+  fs.writeFileSync(cliAuthFile, payloadA, 'utf8')
+  const capA = await worker.request('wb.capture', { label: 'Alice' })
+
+  fs.writeFileSync(cliAuthFile, payloadB, 'utf8')
+  const capB = await worker.request('wb.capture', { label: 'Bob' })
+
+  // Start refreshing A (which pauses on /auth/token/refresh), then delete A while in flight.
+  expireA = true
+  const inFlightRefresh = worker.request('wb.credits.refresh', { accountId: capA.account.id })
+  await refreshStartedPromise
+
+  const deleted = await worker.request('wb.delete', { accountId: capA.account.id })
+  assert.deepEqual(
+    deleted.state.accounts.map((a) => a.id),
+    [capB.account.id]
+  )
+
+  releaseRefresh()
+  const afterInFlight = await inFlightRefresh
+
+  // A must NOT be resurrected in accounts or secret files, and B's live auth file stays untouched.
+  assert.deepEqual(
+    afterInFlight.state.accounts.map((a) => a.id),
+    [capB.account.id]
+  )
+  const snapshotFiles = fs.readdirSync(path.join(profilesDir, '.snapshots'))
+  assert.equal(
+    snapshotFiles.some((f) => f.includes(capA.account.id)),
+    false
+  )
+  assert.equal(JSON.parse(fs.readFileSync(cliAuthFile, 'utf8')).auth.accessToken, 'jwt-del-b-valid-222222')
+
+  assert.deepEqual(worker.refusals, [])
+  await worker.deactivate()
+})
+
+test('does not let a stale in-flight refresh overwrite a newer token set concurrently', async () => {
+  const ctx = makeTempEnv()
+  main.setFsEnvForTesting(ctx.fsEnv)
+
+  const cliAuthFile = path.join(
+    ctx.root,
+    '.local',
+    'share',
+    'CodeBuddyExtension',
+    'Data',
+    'Public',
+    'auth',
+    'Tencent-Cloud.coding-copilot.info'
+  )
+  fs.mkdirSync(path.dirname(cliAuthFile), { recursive: true })
+  fs.writeFileSync(
+    cliAuthFile,
+    JSON.stringify({
+      auth: {
+        accessToken: 'jwt-stale-old-11111111',
+        refreshToken: 'ref-stale-old-11111111',
+        domain: 'www.codebuddy.cn'
+      },
+      account: { uid: 'uid-stale-a', nickname: 'Alice' }
+    }),
+    'utf8'
+  )
+
+  let expireOld = false
+  let releaseRefresh!: () => void
+  const refreshGate = new Promise<void>((resolve) => {
+    releaseRefresh = resolve
+  })
+  let refreshStarted!: () => void
+  const refreshStartedPromise = new Promise<void>((resolve) => {
+    refreshStarted = resolve
+  })
+
+  main.setFetchForTesting((async (input: string | URL | Request, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+    const headers = (init?.headers ?? {}) as Record<string, string>
+    const token = (headers.authorization || headers.Authorization || '').replace(/^Bearer\s+/i, '')
+
+    if (url.includes('/v2/plugin/auth/token/refresh')) {
+      refreshStarted()
+      await refreshGate
+      return new Response(
+        JSON.stringify({
+          code: 0,
+          data: {
+            accessToken: 'jwt-stale-late-888888',
+            refreshToken: 'ref-stale-late-888888',
+            expiresIn: 3600,
+            domain: 'www.codebuddy.cn'
+          }
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      )
+    }
+    if (url.includes('/billing/meter/get-user-resource')) {
+      if (token === 'jwt-stale-old-11111111' && expireOld) {
+        return new Response('{}', { status: 401 })
+      }
+      const remain = token === 'jwt-manual-fresh-999999' ? '999' : token === 'jwt-stale-late-888888' ? '111' : '500'
+      return new Response(
+        JSON.stringify({
+          data: {
+            Response: {
+              Data: {
+                Accounts: [
+                  {
+                    PackageCode: 'TCACA_code_008_cfWoLwvjU4',
+                    PackageName: '月度积分',
+                    CycleCapacityRemainPrecise: remain,
+                    CycleCapacitySizePrecise: '1000',
+                    CycleEndTime: Date.now() + 8 * 24 * 60 * 60 * 1000
+                  }
+                ]
+              }
+            }
+          }
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      )
+    }
+    throw new Error(`Unexpected URL: ${url}`)
+  }) as FetchImpl)
+
+  const host = mockHost({
+    settings: {
+      authFilePath: '',
+      binaryPath: ctx.fakeBin,
+      creditsRefreshMinutes: 0,
+      profilesDir: path.join(ctx.root, 'profiles')
+    },
+    results: {
+      'secrets.protection': { status: 'os-keyring' }
+    }
+  })
+
+  const worker = await mountWorker(main, { host })
+  const cap = await worker.request('wb.capture', { label: 'Alice' })
+
+  expireOld = true
+  const inFlight = worker.request('wb.credits.refresh', { accountId: cap.account.id })
+  await refreshStartedPromise
+
+  // User sets a newer token while the old refresh is still in flight.
+  const setRes = await worker.request('wb.token.set', {
+    accountId: cap.account.id,
+    token: 'jwt-manual-fresh-999999'
+  })
+  assert.equal(setRes.state.accounts[0].credits?.remainingCredits, 999)
+
+  releaseRefresh()
+  const finalRes = await inFlight
+  assert.equal(finalRes.state.accounts[0].credits?.remainingCredits, 999)
+  // Live disk file must NOT be overwritten by the stale refresh response.
+  assert.equal(JSON.parse(fs.readFileSync(cliAuthFile, 'utf8')).auth.accessToken, 'jwt-stale-old-11111111')
+
+  assert.deepEqual(worker.refusals, [])
+  await worker.deactivate()
+})
+
+test('check-in token renewal updates both snapshot and active CLI auth file', async () => {
+  const ctx = makeTempEnv()
+  main.setFsEnvForTesting(ctx.fsEnv)
+
+  const cliAuthFile = path.join(
+    ctx.root,
+    '.local',
+    'share',
+    'CodeBuddyExtension',
+    'Data',
+    'Public',
+    'auth',
+    'Tencent-Cloud.coding-copilot.info'
+  )
+  fs.mkdirSync(path.dirname(cliAuthFile), { recursive: true })
+  fs.writeFileSync(
+    cliAuthFile,
+    JSON.stringify({
+      auth: {
+        accessToken: 'jwt-ck-old-token-111111',
+        refreshToken: 'ref-ck-old-token-111111',
+        domain: 'www.codebuddy.cn'
+      },
+      account: { uid: 'uid-ck-renew-1', nickname: 'Alice' }
+    }),
+    'utf8'
+  )
+
+  let expireOld = false
+  main.setFetchForTesting((async (input: string | URL | Request, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+    const headers = (init?.headers ?? {}) as Record<string, string>
+    const token = (headers.authorization || headers.Authorization || '').replace(/^Bearer\s+/i, '')
+
+    if (url.includes('/v2/plugin/auth/token/refresh')) {
+      return new Response(
+        JSON.stringify({
+          code: 0,
+          data: {
+            accessToken: 'jwt-ck-new-token-222222',
+            refreshToken: 'ref-ck-new-token-222222',
+            expiresIn: 3600,
+            domain: 'www.codebuddy.cn'
+          }
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      )
+    }
+    if (url.endsWith('/v2/billing/meter/checkin-activity-status')) {
+      if (token === 'jwt-ck-old-token-111111' && expireOld) {
+        return new Response('{}', { status: 401 })
+      }
+      return new Response(
+        JSON.stringify({
+          code: 0,
+          data: { active: true, today_checked_in: false, streak_days: 1, daily_credit: 50 }
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      )
+    }
+    if (url.endsWith('/v2/billing/meter/daily-checkin')) {
+      return new Response(
+        JSON.stringify({ code: 0, data: { credit: 50, streak_days: 2 } }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      )
+    }
+    if (url.includes('/billing/meter/get-user-resource')) {
+      return new Response(
+        JSON.stringify({
+          data: {
+            Response: {
+              Data: {
+                Accounts: [
+                  {
+                    PackageCode: 'TCACA_code_008_cfWoLwvjU4',
+                    PackageName: '月度积分',
+                    CycleCapacityRemainPrecise: '550',
+                    CycleCapacitySizePrecise: '1000',
+                    CycleEndTime: Date.now() + 10 * 24 * 60 * 60 * 1000
+                  }
+                ]
+              }
+            }
+          }
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      )
+    }
+    throw new Error(`Unexpected URL: ${url}`)
+  }) as FetchImpl)
+
+  const host = mockHost({
+    capabilities: ['storage:own', 'secrets:own', 'settings:own', 'notifications:show'],
+    settings: {
+      profilesDir: path.join(ctx.root, 'profiles'),
+      creditsRefreshMinutes: 0
+    }
+  })
+
+  const worker = await mountWorker(main, { host })
+  const cap = await worker.request('wb.capture', { label: 'Alice' })
+
+  expireOld = true
+  const ck = await worker.request('wb.checkin', { accountId: cap.account.id })
+  assert.equal(ck.status, 'checked_in')
+  assert.equal(ck.credit, 50)
+
+  const live = JSON.parse(fs.readFileSync(cliAuthFile, 'utf8'))
+  assert.equal(live.auth.accessToken, 'jwt-ck-new-token-222222')
+  assert.equal(live.auth.refreshToken, 'ref-ck-new-token-222222')
+
+  assert.deepEqual(worker.refusals, [])
+  await worker.deactivate()
+})

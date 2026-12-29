@@ -451,36 +451,257 @@ export function deriveDefaultLabel(meta: ParsedAuthMeta | null, existingCount: n
   return `WorkBuddy 账号 #${existingCount + 1}`
 }
 
+export interface PlaintextAuthDetails {
+  encrypted: boolean
+  accessToken: string | null
+  refreshToken: string | null
+  expiresAt: number | null
+  refreshExpiresAt: number | null
+  lastRefreshTime: number | null
+  domain: string | null
+}
+
+function collectAuthRecords(root: Record<string, unknown>): Record<string, unknown>[] {
+  const records: Record<string, unknown>[] = []
+  const maybePush = (v: unknown) => {
+    if (v && typeof v === 'object' && !Array.isArray(v)) {
+      records.push(v as Record<string, unknown>)
+    }
+  }
+  maybePush(root.auth)
+  if (root.account && typeof root.account === 'object' && !Array.isArray(root.account)) {
+    const acc = root.account as Record<string, unknown>
+    maybePush(acc.auth)
+    maybePush(acc.token)
+  }
+  maybePush(root.account)
+  maybePush(root.currentAccount)
+  maybePush(root)
+  return records
+}
+
+/**
+ * Best-effort extraction of plaintext auth tokens and refresh timestamps from an unencrypted
+ * WorkBuddy / CodeBuddy auth file. Returns empty tokens with `encrypted: true` for `$wbEncrypted`
+ * envelopes.
+ */
+export function extractPlaintextAuthDetails(buf: Buffer): PlaintextAuthDetails {
+  const empty: PlaintextAuthDetails = {
+    encrypted: false,
+    accessToken: null,
+    refreshToken: null,
+    expiresAt: null,
+    refreshExpiresAt: null,
+    lastRefreshTime: null,
+    domain: null
+  }
+  try {
+    const text = buf.toString('utf8').trim()
+    if (!text) return empty
+    const parsed = JSON.parse(text) as unknown
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return empty
+    const root = parsed as Record<string, unknown>
+    if (isEncryptedEnvelope(root)) {
+      return { ...empty, encrypted: true }
+    }
+    const records = collectAuthRecords(root)
+    const rawAccess = pickString(records, ['accessToken', 'access_token', 'token'])
+    const rawRefresh = pickString(records, ['refreshToken', 'refresh_token'])
+    return {
+      encrypted: false,
+      accessToken: rawAccess && rawAccess.length >= 16 ? rawAccess : null,
+      refreshToken: rawRefresh && rawRefresh.length >= 8 ? rawRefresh : null,
+      expiresAt: pickTimestamp(records, ['expiresAt', 'expires_at', 'expireTime', 'tokenExpiresAt']),
+      refreshExpiresAt: pickTimestamp(records, ['refreshExpiresAt', 'refresh_expires_at']),
+      lastRefreshTime: pickTimestamp(records, [
+        'lastRefreshTime',
+        'last_refresh_time',
+        'refreshedAt',
+        'refreshed_at'
+      ]),
+      domain: pickString(records, ['domain', 'endpoint', 'host'])
+    }
+  } catch {
+    return empty
+  }
+}
+
 /**
  * Best-effort extraction of a plaintext accessToken from an unencrypted WorkBuddy / CodeBuddy
  * auth file. Returns null when the file uses `$wbEncrypted` envelopes.
  */
 export function extractPlaintextAccessToken(buf: Buffer): string | null {
+  return extractPlaintextAuthDetails(buf).accessToken
+}
+
+/**
+ * Best-effort extraction of a plaintext refreshToken from an unencrypted WorkBuddy / CodeBuddy
+ * auth file. Returns null when the file uses `$wbEncrypted` envelopes.
+ */
+export function extractPlaintextRefreshToken(buf: Buffer): string | null {
+  return extractPlaintextAuthDetails(buf).refreshToken
+}
+
+function hasAnyTokenKey(rec: Record<string, unknown>): boolean {
+  return (
+    'accessToken' in rec ||
+    'access_token' in rec ||
+    'refreshToken' in rec ||
+    'refresh_token' in rec ||
+    (typeof rec.token === 'string' && rec.token.length >= 16)
+  )
+}
+
+/**
+ * Updates token fields inside a plaintext auth snapshot (e.g., CodeBuddy CLI
+ * `Tencent-Cloud.coding-copilot.info`), returning the re-encoded base64 payload and SHA-256 hash.
+ * Returns null when the snapshot is encrypted (`$wbEncrypted`) or not valid JSON.
+ */
+export function patchPlaintextAuthSnapshot(
+  rawBase64: string,
+  update: {
+    accessToken: string
+    refreshToken?: string | null
+    expiresAt?: number | null
+    refreshExpiresAt?: number | null
+    domain?: string | null
+    tokenType?: string | null
+    now?: number
+  }
+): { rawBase64: string; contentHash: string } | null {
   try {
-    const parsed = JSON.parse(buf.toString('utf8').trim()) as unknown
+    const parsed = JSON.parse(Buffer.from(rawBase64, 'base64').toString('utf8').trim()) as unknown
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null
-    const root = parsed as Record<string, unknown>
-    const records: Record<string, unknown>[] = []
-    const maybePush = (v: unknown) => {
-      if (v && typeof v === 'object' && !Array.isArray(v)) {
-        records.push(v as Record<string, unknown>)
+    if (isEncryptedEnvelope(parsed)) return null
+
+    const clone = JSON.parse(JSON.stringify(parsed)) as Record<string, unknown>
+    const targets: { rec: Record<string, unknown>; isPrimaryAuth: boolean }[] = []
+    const seen = new Set<Record<string, unknown>>()
+    const addTarget = (value: unknown, isPrimaryAuth: boolean, requireExistingKey: boolean) => {
+      if (!value || typeof value !== 'object' || Array.isArray(value)) return
+      const rec = value as Record<string, unknown>
+      if (seen.has(rec)) return
+      if (requireExistingKey && !hasAnyTokenKey(rec)) return
+      seen.add(rec)
+      targets.push({ rec, isPrimaryAuth })
+    }
+
+    addTarget(clone.auth, true, false)
+    if (clone.account && typeof clone.account === 'object' && !Array.isArray(clone.account)) {
+      const acc = clone.account as Record<string, unknown>
+      addTarget(acc.auth, true, false)
+      addTarget(acc.token, true, false)
+      addTarget(acc, false, true)
+    }
+    addTarget(clone.currentAccount, false, true)
+    addTarget(clone, false, true)
+
+    if (targets.length === 0) {
+      const authObj: Record<string, unknown> = {}
+      clone.auth = authObj
+      targets.push({ rec: authObj, isPrimaryAuth: true })
+    }
+
+    const now = update.now ?? Date.now()
+    for (const { rec, isPrimaryAuth } of targets) {
+      rec.accessToken = update.accessToken
+      if ('access_token' in rec) rec.access_token = update.accessToken
+      if ('token' in rec && typeof rec.token === 'string') rec.token = update.accessToken
+
+      if (update.refreshToken) {
+        rec.refreshToken = update.refreshToken
+        if ('refresh_token' in rec) rec.refresh_token = update.refreshToken
+      }
+
+      if (isPrimaryAuth || 'lastRefreshTime' in rec) {
+        rec.lastRefreshTime = now
+      }
+      if ('last_refresh_time' in rec) rec.last_refresh_time = now
+
+      if (update.expiresAt) {
+        if (isPrimaryAuth || 'expiresAt' in rec) rec.expiresAt = update.expiresAt
+        if ('expires_at' in rec) rec.expires_at = update.expiresAt
+      }
+      if (update.refreshExpiresAt) {
+        if (isPrimaryAuth || 'refreshExpiresAt' in rec) rec.refreshExpiresAt = update.refreshExpiresAt
+        if ('refresh_expires_at' in rec) rec.refresh_expires_at = update.refreshExpiresAt
+      }
+      if (update.domain && (isPrimaryAuth || 'domain' in rec)) {
+        rec.domain = update.domain
+      }
+      if (update.tokenType && (isPrimaryAuth || 'tokenType' in rec)) {
+        rec.tokenType = update.tokenType
       }
     }
-    maybePush(root.auth)
-    maybePush(root.account)
-    maybePush(root.currentAccount)
-    if (root.account && typeof root.account === 'object' && !Array.isArray(root.account)) {
-      const acc = root.account as Record<string, unknown>
-      maybePush(acc.auth)
-      maybePush(acc.token)
+
+    const buf = Buffer.from(JSON.stringify(clone, null, 2), 'utf8')
+    return {
+      rawBase64: buf.toString('base64'),
+      contentHash: sha256Buffer(buf)
     }
-    maybePush(root)
-    const token = pickString(records, ['accessToken', 'access_token', 'token'])
-    if (!token || token.length < 16) return null
-    return token
   } catch {
     return null
   }
+}
+
+/**
+ * Decides whether a live plaintext auth file on disk has fresher (or validly updated)
+ * credentials that should be synced back into a matching saved account snapshot.
+ */
+export function shouldAdoptDiskAuthOverSnapshot(
+  disk: PlaintextAuthDetails,
+  stored: PlaintextAuthDetails | null,
+  options?: { diskMtimeMs?: number | null; now?: number }
+): boolean {
+  if (disk.encrypted || !disk.accessToken) return false
+  if (!stored || stored.encrypted || !stored.accessToken) return true
+
+  const now = options?.now ?? Date.now()
+  const sameTokens =
+    disk.accessToken === stored.accessToken && disk.refreshToken === stored.refreshToken
+
+  if (sameTokens) {
+    if (
+      disk.lastRefreshTime !== null &&
+      (stored.lastRefreshTime === null || disk.lastRefreshTime > stored.lastRefreshTime)
+    ) {
+      return true
+    }
+    if (disk.expiresAt !== null && (stored.expiresAt === null || disk.expiresAt > stored.expiresAt)) {
+      return true
+    }
+    return false
+  }
+
+  if (disk.lastRefreshTime !== null && stored.lastRefreshTime !== null) {
+    if (disk.lastRefreshTime > stored.lastRefreshTime) return true
+    if (disk.lastRefreshTime < stored.lastRefreshTime) return false
+  }
+
+  if (disk.expiresAt !== null && stored.expiresAt !== null) {
+    if (disk.expiresAt > stored.expiresAt) return true
+    if (disk.expiresAt < stored.expiresAt) return false
+  }
+
+  if (
+    disk.expiresAt !== null &&
+    disk.expiresAt <= now &&
+    stored.expiresAt !== null &&
+    stored.expiresAt > now
+  ) {
+    return false
+  }
+
+  if (
+    disk.lastRefreshTime === null &&
+    stored.lastRefreshTime !== null &&
+    typeof options?.diskMtimeMs === 'number' &&
+    options.diskMtimeMs + 1000 < stored.lastRefreshTime
+  ) {
+    return false
+  }
+
+  return true
 }
 
 export function readAuthFileSnapshot(authFilePath: string): {
@@ -489,15 +710,23 @@ export function readAuthFileSnapshot(authFilePath: string): {
   contentHash: string | null
   meta: ParsedAuthMeta | null
   plaintextAccessToken: string | null
+  plaintextRefreshToken: string | null
+  authDetails: PlaintextAuthDetails | null
+  mtimeMs: number | null
 } {
   try {
+    const stat = fs.statSync(authFilePath)
     const buf = fs.readFileSync(authFilePath)
+    const authDetails = extractPlaintextAuthDetails(buf)
     return {
       exists: true,
       rawBase64: buf.toString('base64'),
       contentHash: sha256Buffer(buf),
       meta: parseWorkBuddyAuthBuffer(buf),
-      plaintextAccessToken: extractPlaintextAccessToken(buf)
+      plaintextAccessToken: authDetails.accessToken,
+      plaintextRefreshToken: authDetails.refreshToken,
+      authDetails,
+      mtimeMs: stat.mtimeMs
     }
   } catch {
     return {
@@ -505,7 +734,10 @@ export function readAuthFileSnapshot(authFilePath: string): {
       rawBase64: null,
       contentHash: null,
       meta: null,
-      plaintextAccessToken: null
+      plaintextAccessToken: null,
+      plaintextRefreshToken: null,
+      authDetails: null,
+      mtimeMs: null
     }
   }
 }

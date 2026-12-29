@@ -3,6 +3,7 @@ import * as fs from 'node:fs'
 import * as path from 'node:path'
 import type { JsonValue, OrcaWorkerApi } from 'orca/worker'
 import type {
+  AccountCreditsInfo,
   ActionResult,
   IsolatedProfile,
   PendingOAuthSession,
@@ -43,10 +44,12 @@ import {
   deleteLocalFallbackSnapshot,
   deriveDefaultLabel,
   detectCurrentLogin,
+  extractPlaintextAuthDetails,
   inferAuthSourceKind,
   inspectIsolatedProfileAuth,
   isWorkBuddyRunningDefault,
   launchWorkBuddyDefault,
+  patchPlaintextAuthSnapshot,
   readAuthFileSnapshot,
   readLocalFallbackSecret,
   readLocalFallbackSnapshot,
@@ -55,6 +58,7 @@ import {
   resolvePrimaryCodeBuddyCliAuthPath,
   resolveProfilesRoot,
   resolveWorkBuddyDesktopSyncPath,
+  shouldAdoptDiskAuthOverSnapshot,
   stopWorkBuddyDefault,
   syncCodeBuddyCliEndpoint,
   writeAuthFileAtomically,
@@ -96,12 +100,57 @@ interface PluginSettings {
   profilesDir: string
 }
 
+type TokenRenewalOutcome =
+  | {
+      status: 'renewed'
+      accessToken: string
+      generation: number
+      site: WorkBuddySite
+      refreshedFromNetwork: boolean
+    }
+  | { status: 'deleted' }
+  | {
+      status: 'stale'
+      accessToken: string | null
+      generation: number
+      site: WorkBuddySite
+    }
+  | { status: 'no-refresh-token' }
+  | { status: 'failed'; error: unknown }
+
 let activeFsEnv: FsEnv = defaultFsEnv()
 let activeFetchImpl: FetchImpl | null = null
 let pollTimer: ReturnType<typeof setInterval> | null = null
 let activeOAuth: { session: PendingOAuthSession; abort: AbortController } | null = null
 let checkinInFlight = false
 let lastManualCheckinAt = 0
+let stateLockChain: Promise<void> = Promise.resolve()
+const accountGenerations = new Map<string, number>()
+const inFlightRefreshes = new Map<string, Promise<TokenRenewalOutcome>>()
+
+function getAccountGeneration(accountId: string): number {
+  return accountGenerations.get(accountId) ?? 0
+}
+
+function bumpAccountGeneration(accountId: string): number {
+  const next = getAccountGeneration(accountId) + 1
+  accountGenerations.set(accountId, next)
+  return next
+}
+
+async function withStateLock<T>(fn: () => Promise<T>): Promise<T> {
+  const prev = stateLockChain
+  let release!: () => void
+  stateLockChain = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  await prev
+  try {
+    return await fn()
+  } finally {
+    release()
+  }
+}
 
 /** Test hooks so unit tests run against isolated temp directories and mocked billing APIs. */
 export function setFsEnvForTesting(env: FsEnv | null): void {
@@ -123,6 +172,9 @@ export function deactivate(): void {
   }
   checkinInFlight = false
   lastManualCheckinAt = 0
+  inFlightRefreshes.clear()
+  accountGenerations.clear()
+  stateLockChain = Promise.resolve()
 }
 
 function asArray<T>(value: JsonValue | null): T[] {
@@ -487,6 +539,331 @@ function makeHostError(code: string, message: string): Error & { code: string } 
   return err
 }
 
+async function syncLiveAuthFileToMatchingAccountUnlocked(
+  orca: OrcaWorkerApi,
+  settings: PluginSettings,
+  profilesRoot: string
+): Promise<{ accountId: string; synced: boolean } | null> {
+  const auth = resolveAuthFilePath(activeFsEnv, settings.authFilePath)
+  if (!auth.exists) return null
+
+  const diskSnap = readAuthFileSnapshot(auth.authFilePath)
+  if (
+    !diskSnap.exists ||
+    !diskSnap.rawBase64 ||
+    !diskSnap.contentHash ||
+    !diskSnap.authDetails ||
+    diskSnap.meta?.encrypted ||
+    !diskSnap.plaintextAccessToken
+  ) {
+    return null
+  }
+
+  const accounts = await readAccounts(orca)
+  if (accounts.length === 0) return null
+
+  const storedActiveId = await readActiveAccountId(orca)
+  let idx = accounts.findIndex((a) => a.contentHash === diskSnap.contentHash)
+  if (idx < 0 && diskSnap.meta?.uid) {
+    if (storedActiveId) {
+      idx = accounts.findIndex((a) => a.id === storedActiveId && a.uid === diskSnap.meta?.uid)
+    }
+    if (idx < 0) {
+      idx = accounts.findIndex((a) => a.uid !== null && a.uid === diskSnap.meta?.uid)
+    }
+  }
+  if (idx < 0) return null
+
+  const acc = accounts[idx]
+  if (acc.contentHash === diskSnap.contentHash) {
+    // Snapshot already matches disk; backfill refresh/query tokens if missing from secret store.
+    if (diskSnap.plaintextRefreshToken) {
+      const existingRefresh = await loadRefreshToken(orca, profilesRoot, acc.id)
+      if (!existingRefresh) {
+        await saveRefreshToken(orca, profilesRoot, acc.id, diskSnap.plaintextRefreshToken)
+      }
+    }
+    if (acc.hasQueryToken) {
+      const existingToken = await loadQueryToken(orca, profilesRoot, acc.id)
+      if (!existingToken) {
+        await saveQueryToken(orca, profilesRoot, acc.id, diskSnap.plaintextAccessToken)
+      }
+    }
+    return { accountId: acc.id, synced: false }
+  }
+
+  const storedRaw = await loadSnapshotPayload(orca, profilesRoot, acc)
+  const storedDetails = storedRaw
+    ? extractPlaintextAuthDetails(Buffer.from(storedRaw, 'base64'))
+    : null
+
+  if (
+    !shouldAdoptDiskAuthOverSnapshot(diskSnap.authDetails, storedDetails, {
+      diskMtimeMs: diskSnap.mtimeMs
+    })
+  ) {
+    return { accountId: acc.id, synced: false }
+  }
+
+  const storageKind = await saveSnapshotPayload(orca, profilesRoot, acc.id, diskSnap.rawBase64)
+  await saveQueryToken(orca, profilesRoot, acc.id, diskSnap.plaintextAccessToken)
+  if (diskSnap.plaintextRefreshToken) {
+    await saveRefreshToken(orca, profilesRoot, acc.id, diskSnap.plaintextRefreshToken)
+  }
+
+  accounts[idx] = {
+    ...acc,
+    nickname: diskSnap.meta?.nickname ?? acc.nickname,
+    email: diskSnap.meta?.email ?? acc.email,
+    phone: diskSnap.meta?.phone ?? acc.phone,
+    enterprise: diskSnap.meta?.enterprise ?? acc.enterprise,
+    hasQueryToken: true,
+    encrypted: false,
+    authFilePath: auth.authFilePath,
+    contentHash: diskSnap.contentHash,
+    storageKind,
+    updatedAt: Date.now()
+  }
+  await writeAccounts(orca, accounts)
+  bumpAccountGeneration(acc.id)
+  return { accountId: acc.id, synced: true }
+}
+
+async function syncLiveAuthFileToMatchingAccount(
+  orca: OrcaWorkerApi,
+  settings: PluginSettings,
+  profilesRoot: string
+): Promise<{ accountId: string; synced: boolean } | null> {
+  return withStateLock(() => syncLiveAuthFileToMatchingAccountUnlocked(orca, settings, profilesRoot))
+}
+
+async function commitAccountCredits(
+  orca: OrcaWorkerApi,
+  accountId: string,
+  expectedGeneration: number,
+  patch: { hasQueryToken: boolean; credits: AccountCreditsInfo }
+): Promise<boolean> {
+  return withStateLock(async () => {
+    const accounts = await readAccounts(orca)
+    const idx = accounts.findIndex((a) => a.id === accountId)
+    if (idx < 0) return false
+    if (getAccountGeneration(accountId) !== expectedGeneration) return false
+    accounts[idx] = {
+      ...accounts[idx],
+      hasQueryToken: patch.hasQueryToken,
+      credits: patch.credits
+    }
+    await writeAccounts(orca, accounts)
+    return true
+  })
+}
+
+async function renewAccountToken(
+  orca: OrcaWorkerApi,
+  accountId: string,
+  failedAccessToken: string
+): Promise<TokenRenewalOutcome> {
+  const existing = inFlightRefreshes.get(accountId)
+  if (existing) return existing
+
+  const promise = (async (): Promise<TokenRenewalOutcome> => {
+    const settings = await readSettings(orca)
+    const profilesRoot = resolveProfilesRoot(activeFsEnv, settings.profilesDir)
+
+    const prep = await withStateLock(async () => {
+      await syncLiveAuthFileToMatchingAccountUnlocked(orca, settings, profilesRoot)
+      const accounts = await readAccounts(orca)
+      const acc = accounts.find((a) => a.id === accountId)
+      if (!acc) return { kind: 'deleted' as const }
+
+      const generation = getAccountGeneration(accountId)
+      const currentToken = await loadQueryToken(orca, profilesRoot, accountId)
+      if (currentToken && currentToken !== failedAccessToken) {
+        return {
+          kind: 'already-updated' as const,
+          accessToken: currentToken,
+          generation,
+          site: acc.site
+        }
+      }
+
+      let storedRefresh = await loadRefreshToken(orca, profilesRoot, accountId)
+      const rawSnapshot = await loadSnapshotPayload(orca, profilesRoot, acc)
+      let snapshotDomain: string | null = null
+      if (rawSnapshot) {
+        const details = extractPlaintextAuthDetails(Buffer.from(rawSnapshot, 'base64'))
+        if (!details.encrypted) {
+          snapshotDomain = details.domain
+          if (!storedRefresh && details.refreshToken) {
+            storedRefresh = details.refreshToken
+          }
+        }
+      }
+
+      if (!storedRefresh) {
+        return { kind: 'no-refresh-token' as const }
+      }
+
+      return {
+        kind: 'ready' as const,
+        account: acc,
+        generation,
+        accessToken: currentToken || failedAccessToken,
+        refreshToken: storedRefresh,
+        baselineContentHash: acc.contentHash,
+        domain: snapshotDomain || (acc.site === 'intl' ? 'www.codebuddy.ai' : 'www.codebuddy.cn')
+      }
+    })
+
+    if (prep.kind === 'deleted') return { status: 'deleted' }
+    if (prep.kind === 'no-refresh-token') return { status: 'no-refresh-token' }
+    if (prep.kind === 'already-updated') {
+      return {
+        status: 'renewed',
+        accessToken: prep.accessToken,
+        generation: prep.generation,
+        site: prep.site,
+        refreshedFromNetwork: false
+      }
+    }
+
+    let renewed: OAuthTokenSet
+    try {
+      renewed = await refreshWorkBuddyOAuthToken(
+        prep.accessToken,
+        prep.refreshToken,
+        prep.domain,
+        {
+          site: prep.account.site,
+          fetchImpl: activeFetchImpl ?? undefined,
+          uid: prep.account.uid
+        }
+      )
+    } catch (error) {
+      return { status: 'failed', error }
+    }
+
+    return withStateLock(async () => {
+      const accounts = await readAccounts(orca)
+      const idx = accounts.findIndex((a) => a.id === accountId)
+      if (idx < 0) {
+        return { status: 'deleted' as const }
+      }
+
+      const freshAcc = accounts[idx]
+      const currentGen = getAccountGeneration(accountId)
+      const currentToken = await loadQueryToken(orca, profilesRoot, accountId)
+      const currentRefresh = await loadRefreshToken(orca, profilesRoot, accountId)
+
+      const credentialsChanged =
+        currentGen !== prep.generation ||
+        freshAcc.contentHash !== prep.baselineContentHash ||
+        (currentToken !== null && currentToken !== prep.accessToken) ||
+        (currentRefresh !== null && currentRefresh !== prep.refreshToken)
+
+      if (credentialsChanged) {
+        return {
+          status: 'stale' as const,
+          accessToken: currentToken,
+          generation: currentGen,
+          site: freshAcc.site
+        }
+      }
+
+      const now = Date.now()
+      let nextContentHash = freshAcc.contentHash
+      let nextStorageKind = freshAcc.storageKind
+      let patchedBase64: string | null = null
+
+      const existingSnapshot = await loadSnapshotPayload(orca, profilesRoot, freshAcc)
+      if (existingSnapshot && !freshAcc.encrypted) {
+        const patched = patchPlaintextAuthSnapshot(existingSnapshot, {
+          accessToken: renewed.accessToken,
+          refreshToken: renewed.refreshToken,
+          expiresAt: renewed.expiresAt,
+          refreshExpiresAt: renewed.refreshExpiresAt,
+          domain: renewed.domain,
+          tokenType: renewed.tokenType,
+          now
+        })
+        if (patched) {
+          nextStorageKind = await saveSnapshotPayload(
+            orca,
+            profilesRoot,
+            accountId,
+            patched.rawBase64
+          )
+          nextContentHash = patched.contentHash
+          patchedBase64 = patched.rawBase64
+        }
+      }
+
+      await saveQueryToken(orca, profilesRoot, accountId, renewed.accessToken)
+      if (renewed.refreshToken) {
+        await saveRefreshToken(orca, profilesRoot, accountId, renewed.refreshToken)
+      }
+
+      accounts[idx] = {
+        ...freshAcc,
+        hasQueryToken: true,
+        contentHash: nextContentHash,
+        storageKind: nextStorageKind,
+        updatedAt: now
+      }
+      await writeAccounts(orca, accounts)
+      const nextGen = bumpAccountGeneration(accountId)
+
+      if (patchedBase64) {
+        const resolved = resolveAuthFilePath(
+          activeFsEnv,
+          settings.authFilePath || freshAcc.authFilePath
+        )
+        const candidateAuthPath = settings.authFilePath
+          ? resolved.authFilePath
+          : freshAcc.authFilePath || resolved.authFilePath
+        const liveDisk = readAuthFileSnapshot(candidateAuthPath)
+        const matchesActiveOnDisk =
+          liveDisk.exists &&
+          !liveDisk.meta?.encrypted &&
+          (liveDisk.contentHash === prep.baselineContentHash ||
+            (freshAcc.uid !== null && liveDisk.meta?.uid === freshAcc.uid))
+
+        if (matchesActiveOnDisk) {
+          writeAuthFileAtomically(candidateAuthPath, patchedBase64)
+          const isDesktopTarget = inferAuthSourceKind(candidateAuthPath) === 'workbuddy-desktop'
+          const desktopSyncPath = resolveWorkBuddyDesktopSyncPath(activeFsEnv)
+          if (
+            !isDesktopTarget &&
+            settings.syncWorkBuddyDesktop &&
+            desktopSyncPath !== candidateAuthPath
+          ) {
+            const sanitized = buildDesktopSyncPayload(patchedBase64)
+            if (sanitized) {
+              writeAuthFileAtomically(desktopSyncPath, sanitized)
+            }
+          }
+        }
+      }
+
+      return {
+        status: 'renewed' as const,
+        accessToken: renewed.accessToken,
+        generation: nextGen,
+        site: freshAcc.site,
+        refreshedFromNetwork: true
+      }
+    })
+  })()
+
+  inFlightRefreshes.set(accountId, promise)
+  void promise.finally(() => {
+    if (inFlightRefreshes.get(accountId) === promise) {
+      inFlightRefreshes.delete(accountId)
+    }
+  })
+  return promise
+}
+
 async function captureCurrentAccount(
   orca: OrcaWorkerApi,
   input?: { label?: string; note?: string; forceNew?: boolean; site?: WorkBuddySite }
@@ -501,103 +878,117 @@ async function captureCurrentAccount(
     )
   }
 
-  const accounts = await readAccounts(orca)
   const profilesRoot = resolveProfilesRoot(activeFsEnv, settings.profilesDir)
-  const now = Date.now()
-
-  const existingIndex = input?.forceNew
-    ? -1
-    : accounts.findIndex(
-        (a) =>
-          a.contentHash === snap.contentHash ||
-          (snap.meta?.uid !== null && snap.meta?.uid !== undefined && a.uid === snap.meta.uid)
-      )
-
   const trimmedLabel = input?.label?.trim() || ''
   const trimmedNote = input?.note?.trim() ?? ''
   const detectedSite = input?.site ?? detectSiteFromEndpoint(snap.meta?.endpoint)
 
-  let account: SnapshotAccount
-  let updatedExisting = false
+  const captured = await withStateLock(async () => {
+    const accounts = await readAccounts(orca)
+    const now = Date.now()
+    const existingIndex = input?.forceNew
+      ? -1
+      : accounts.findIndex(
+          (a) =>
+            a.contentHash === snap.contentHash ||
+            (snap.meta?.uid !== null && snap.meta?.uid !== undefined && a.uid === snap.meta.uid)
+        )
 
-  if (existingIndex >= 0) {
-    updatedExisting = true
-    const prev = accounts[existingIndex]
-    const storageKind = await saveSnapshotPayload(orca, profilesRoot, prev.id, snap.rawBase64)
-    let hasQueryToken = prev.hasQueryToken
-    if (snap.plaintextAccessToken) {
-      await saveQueryToken(orca, profilesRoot, prev.id, snap.plaintextAccessToken)
-      hasQueryToken = true
-    }
-    account = {
-      ...prev,
-      label: trimmedLabel || prev.label,
-      note: input?.note !== undefined ? trimmedNote : prev.note,
-      uid: snap.meta?.uid ?? prev.uid,
-      nickname: snap.meta?.nickname ?? prev.nickname,
-      email: snap.meta?.email ?? prev.email,
-      phone: snap.meta?.phone ?? prev.phone,
-      enterprise: snap.meta?.enterprise ?? prev.enterprise,
-      site: input?.site ?? prev.site ?? detectedSite,
-      hasQueryToken,
-      encrypted: snap.meta?.encrypted ?? prev.encrypted,
-      authFilePath: auth.authFilePath,
-      contentHash: snap.contentHash,
-      storageKind,
-      updatedAt: now,
-      lastUsedAt: now
-    }
-    accounts[existingIndex] = account
-  } else {
-    const id = randomUUID()
-    const storageKind = await saveSnapshotPayload(orca, profilesRoot, id, snap.rawBase64)
-    let hasQueryToken = false
-    if (snap.plaintextAccessToken) {
-      await saveQueryToken(orca, profilesRoot, id, snap.plaintextAccessToken)
-      hasQueryToken = true
-    }
-    account = {
-      id,
-      label: trimmedLabel || deriveDefaultLabel(snap.meta, accounts.length),
-      note: trimmedNote,
-      uid: snap.meta?.uid ?? null,
-      nickname: snap.meta?.nickname ?? null,
-      email: snap.meta?.email ?? null,
-      phone: snap.meta?.phone ?? null,
-      enterprise: snap.meta?.enterprise ?? null,
-      site: detectedSite,
-      hasQueryToken,
-      encrypted: snap.meta?.encrypted ?? false,
-      authFilePath: auth.authFilePath,
-      contentHash: snap.contentHash,
-      storageKind,
-      capturedAt: now,
-      updatedAt: now,
-      lastUsedAt: now,
-      credits: null
-    }
-    accounts.unshift(account)
-  }
+    let account: SnapshotAccount
+    let updatedExisting = false
 
+    if (existingIndex >= 0) {
+      updatedExisting = true
+      const prev = accounts[existingIndex]
+      const storageKind = await saveSnapshotPayload(orca, profilesRoot, prev.id, snap.rawBase64!)
+      let hasQueryToken = prev.hasQueryToken
+      if (snap.plaintextAccessToken) {
+        await saveQueryToken(orca, profilesRoot, prev.id, snap.plaintextAccessToken)
+        hasQueryToken = true
+      }
+      if (snap.plaintextRefreshToken) {
+        await saveRefreshToken(orca, profilesRoot, prev.id, snap.plaintextRefreshToken)
+      }
+      account = {
+        ...prev,
+        label: trimmedLabel || prev.label,
+        note: input?.note !== undefined ? trimmedNote : prev.note,
+        uid: snap.meta?.uid ?? prev.uid,
+        nickname: snap.meta?.nickname ?? prev.nickname,
+        email: snap.meta?.email ?? prev.email,
+        phone: snap.meta?.phone ?? prev.phone,
+        enterprise: snap.meta?.enterprise ?? prev.enterprise,
+        site: input?.site ?? prev.site ?? detectedSite,
+        hasQueryToken,
+        encrypted: snap.meta?.encrypted ?? prev.encrypted,
+        authFilePath: auth.authFilePath,
+        contentHash: snap.contentHash!,
+        storageKind,
+        updatedAt: now,
+        lastUsedAt: now
+      }
+      accounts[existingIndex] = account
+    } else {
+      const id = randomUUID()
+      const storageKind = await saveSnapshotPayload(orca, profilesRoot, id, snap.rawBase64!)
+      let hasQueryToken = false
+      if (snap.plaintextAccessToken) {
+        await saveQueryToken(orca, profilesRoot, id, snap.plaintextAccessToken)
+        hasQueryToken = true
+      }
+      if (snap.plaintextRefreshToken) {
+        await saveRefreshToken(orca, profilesRoot, id, snap.plaintextRefreshToken)
+      }
+      account = {
+        id,
+        label: trimmedLabel || deriveDefaultLabel(snap.meta, accounts.length),
+        note: trimmedNote,
+        uid: snap.meta?.uid ?? null,
+        nickname: snap.meta?.nickname ?? null,
+        email: snap.meta?.email ?? null,
+        phone: snap.meta?.phone ?? null,
+        enterprise: snap.meta?.enterprise ?? null,
+        site: detectedSite,
+        hasQueryToken,
+        encrypted: snap.meta?.encrypted ?? false,
+        authFilePath: auth.authFilePath,
+        contentHash: snap.contentHash!,
+        storageKind,
+        capturedAt: now,
+        updatedAt: now,
+        lastUsedAt: now,
+        credits: null
+      }
+      accounts.unshift(account)
+    }
+
+    await writeAccounts(orca, accounts)
+    await writeActiveAccountId(orca, account.id)
+    const generation = bumpAccountGeneration(account.id)
+    return { account, updatedExisting, generation }
+  })
+
+  let account = captured.account
   // If we automatically extracted a plaintext token, immediately query credits once (read-only).
   if (snap.plaintextAccessToken) {
     const credits = await fetchAccountCredits(snap.plaintextAccessToken, account.site, {
       fetchImpl: activeFetchImpl ?? undefined
     })
-    account = { ...account, credits }
-    const idx = accounts.findIndex((a) => a.id === account.id)
-    if (idx >= 0) accounts[idx] = account
+    const committed = await commitAccountCredits(orca, account.id, captured.generation, {
+      hasQueryToken: true,
+      credits
+    })
+    if (committed) {
+      account = { ...account, credits }
+    }
   }
 
-  await writeAccounts(orca, accounts)
-  await writeActiveAccountId(orca, account.id)
-
   const state = await broadcastState(orca)
-  const message = updatedExisting
+  const message = captured.updatedExisting
     ? `已更新账号「${account.label}」的登录快照`
     : `已保存 WorkBuddy 账号「${account.label}」`
   await notify(orca, 'WorkBuddy Accounts', message)
-  return { state, message, account, updatedExisting }
+  return { state, message, account, updatedExisting: captured.updatedExisting }
 }
 
 async function switchAccount(
@@ -605,31 +996,25 @@ async function switchAccount(
   input: { accountId: string; restart?: boolean }
 ): Promise<ActionResult & { restarted: boolean; backupPath: string | null }> {
   const settings = await readSettings(orca)
-  const accounts = await readAccounts(orca)
-  const targetIndex = accounts.findIndex((a) => a.id === input.accountId)
-  if (targetIndex < 0) {
+  const profilesRoot = resolveProfilesRoot(activeFsEnv, settings.profilesDir)
+  const initialAccounts = await readAccounts(orca)
+  const initialTarget = initialAccounts.find((a) => a.id === input.accountId)
+  if (!initialTarget) {
     throw makeHostError('invalid_params', '找不到指定的 WorkBuddy 账号快照。')
   }
 
-  const target = accounts[targetIndex]
-  const profilesRoot = resolveProfilesRoot(activeFsEnv, settings.profilesDir)
-  const rawBase64 = await loadSnapshotPayload(orca, profilesRoot, target)
-  if (!rawBase64) {
-    throw makeHostError(
-      'action_failed',
-      `账号「${target.label}」的加密凭据快照丢失，请重新登录该账号后再捕获。`
-    )
-  }
+  const initialResolved = resolveAuthFilePath(
+    activeFsEnv,
+    settings.authFilePath || initialTarget.authFilePath
+  )
+  const initialTargetAuthPath = settings.authFilePath
+    ? initialResolved.authFilePath
+    : initialTarget.authFilePath || initialResolved.authFilePath
 
-  const resolved = resolveAuthFilePath(activeFsEnv, settings.authFilePath || target.authFilePath)
-  const targetAuthPath = settings.authFilePath
-    ? resolved.authFilePath
-    : target.authFilePath || resolved.authFilePath
-
-  const isDesktopTarget = inferAuthSourceKind(targetAuthPath) === 'workbuddy-desktop'
+  const isDesktopTarget = inferAuthSourceKind(initialTargetAuthPath) === 'workbuddy-desktop'
   const desktopSyncPath = resolveWorkBuddyDesktopSyncPath(activeFsEnv)
   const willSyncDesktop =
-    !isDesktopTarget && settings.syncWorkBuddyDesktop && desktopSyncPath !== targetAuthPath
+    !isDesktopTarget && settings.syncWorkBuddyDesktop && desktopSyncPath !== initialTargetAuthPath
   const shouldRestartDesktop =
     (input.restart ?? settings.autoRestartOnSwitch) && (isDesktopTarget || willSyncDesktop)
   const bin = resolveBinaryPath(activeFsEnv, settings.binaryPath)
@@ -642,19 +1027,52 @@ async function switchAccount(
     }
   }
 
-  const { backupPath } = writeAuthFileAtomically(targetAuthPath, rawBase64)
-  if (!isDesktopTarget) {
-    syncCodeBuddyCliEndpoint(activeFsEnv, target.site)
-  }
+  const switched = await withStateLock(async () => {
+    // Always preserve fresher CLI-refreshed credentials of the outgoing active account first.
+    await syncLiveAuthFileToMatchingAccountUnlocked(orca, settings, profilesRoot)
 
-  let syncedDesktop = false
-  if (willSyncDesktop) {
-    const sanitized = buildDesktopSyncPayload(rawBase64)
-    if (sanitized) {
-      writeAuthFileAtomically(desktopSyncPath, sanitized)
-      syncedDesktop = true
+    const accounts = await readAccounts(orca)
+    const targetIndex = accounts.findIndex((a) => a.id === input.accountId)
+    if (targetIndex < 0) {
+      throw makeHostError('invalid_params', '找不到指定的 WorkBuddy 账号快照。')
     }
-  }
+
+    const target = accounts[targetIndex]
+    const rawBase64 = await loadSnapshotPayload(orca, profilesRoot, target)
+    if (!rawBase64) {
+      throw makeHostError(
+        'action_failed',
+        `账号「${target.label}」的加密凭据快照丢失，请重新登录该账号后再捕获。`
+      )
+    }
+
+    const resolved = resolveAuthFilePath(activeFsEnv, settings.authFilePath || target.authFilePath)
+    const targetAuthPath = settings.authFilePath
+      ? resolved.authFilePath
+      : target.authFilePath || resolved.authFilePath
+    const targetIsDesktop = inferAuthSourceKind(targetAuthPath) === 'workbuddy-desktop'
+    const targetWillSyncDesktop =
+      !targetIsDesktop && settings.syncWorkBuddyDesktop && desktopSyncPath !== targetAuthPath
+
+    const { backupPath } = writeAuthFileAtomically(targetAuthPath, rawBase64)
+    if (!targetIsDesktop) {
+      syncCodeBuddyCliEndpoint(activeFsEnv, target.site)
+    }
+
+    let syncedDesktop = false
+    if (targetWillSyncDesktop) {
+      const sanitized = buildDesktopSyncPayload(rawBase64)
+      if (sanitized) {
+        writeAuthFileAtomically(desktopSyncPath, sanitized)
+        syncedDesktop = true
+      }
+    }
+
+    accounts[targetIndex] = { ...target, lastUsedAt: Date.now() }
+    await writeAccounts(orca, accounts)
+    await writeActiveAccountId(orca, target.id)
+    return { target, backupPath, syncedDesktop, targetIsDesktop }
+  })
 
   let restarted = false
   if (shouldRestartDesktop && bin.installed && bin.binaryPath) {
@@ -662,20 +1080,16 @@ async function switchAccount(
     restarted = true
   }
 
-  accounts[targetIndex] = { ...target, lastUsedAt: Date.now() }
-  await writeAccounts(orca, accounts)
-  await writeActiveAccountId(orca, target.id)
-
   const state = await broadcastState(orca)
-  const message = !isDesktopTarget
-    ? syncedDesktop
-      ? `已切换 Orca 对话 (CodeBuddy CLI) 到「${target.label}」并同步桌面端`
-      : `已切换 Orca 对话 (CodeBuddy CLI) 到「${target.label}」（新对话立即生效）`
+  const message = !switched.targetIsDesktop
+    ? switched.syncedDesktop
+      ? `已切换 Orca 对话 (CodeBuddy CLI) 到「${switched.target.label}」并同步桌面端`
+      : `已切换 Orca 对话 (CodeBuddy CLI) 到「${switched.target.label}」（新对话立即生效）`
     : restarted
-      ? `已切换到「${target.label}」并重启 WorkBuddy`
-      : `已将凭据切换为「${target.label}」（请重启 WorkBuddy 生效）`
+      ? `已切换到「${switched.target.label}」并重启 WorkBuddy`
+      : `已将凭据切换为「${switched.target.label}」（请重启 WorkBuddy 生效）`
   await notify(orca, 'WorkBuddy Accounts', message)
-  return { state, message, restarted, backupPath }
+  return { state, message, restarted, backupPath: switched.backupPath }
 }
 
 async function refreshCredits(
@@ -684,28 +1098,33 @@ async function refreshCredits(
 ): Promise<ActionResult & { autoSwitchedToLabel: string | null }> {
   const settings = await readSettings(orca)
   const profilesRoot = resolveProfilesRoot(activeFsEnv, settings.profilesDir)
-  const accounts = await readAccounts(orca)
 
-  const targets = input?.accountId
-    ? accounts.filter((a) => a.id === input.accountId)
-    : accounts
+  // Adopt any CLI-refreshed tokens on disk before querying so we don't query/refresh stale tokens.
+  await syncLiveAuthFileToMatchingAccount(orca, settings, profilesRoot)
 
-  if (input?.accountId && targets.length === 0) {
+  const initialAccounts = await readAccounts(orca)
+  const targetIds = input?.accountId
+    ? initialAccounts.filter((a) => a.id === input.accountId).map((a) => a.id)
+    : initialAccounts.map((a) => a.id)
+
+  if (input?.accountId && targetIds.length === 0) {
     throw makeHostError('invalid_params', '找不到指定的账号。')
   }
 
   let queried = 0
   let okCount = 0
 
-  for (let i = 0; i < targets.length; i++) {
-    const acc = targets[i]
+  for (let i = 0; i < targetIds.length; i++) {
+    const accountId = targetIds[i]
+    const currentAccounts = await readAccounts(orca)
+    const acc = currentAccounts.find((a) => a.id === accountId)
+    if (!acc) continue
+
+    let accountGen = getAccountGeneration(acc.id)
     const token = await loadQueryToken(orca, profilesRoot, acc.id)
-    const idx = accounts.findIndex((a) => a.id === acc.id)
-    if (idx < 0) continue
 
     if (!token) {
-      accounts[idx] = {
-        ...accounts[idx],
+      await commitAccountCredits(orca, acc.id, accountGen, {
         hasQueryToken: false,
         credits: {
           status: 'no-token',
@@ -719,7 +1138,7 @@ async function refreshCredits(
           fetchedAt: Date.now(),
           error: '未绑定查余额 Token（点击账号上的「查余额 Token」可绑定只读 JWT）'
         }
-      }
+      })
       continue
     }
 
@@ -732,35 +1151,29 @@ async function refreshCredits(
       fetchImpl: activeFetchImpl ?? undefined
     })
 
-    // Seamless token renewal on 401/403 if we have an OAuth refreshToken stored.
+    // Seamless token renewal on 401/403 with single-flight deduplication and snapshot/disk sync.
     if (info.status === 'auth-expired') {
-      const storedRefresh = await loadRefreshToken(orca, profilesRoot, acc.id)
-      if (storedRefresh) {
-        try {
-          const renewed = await refreshWorkBuddyOAuthToken(
-            token,
-            storedRefresh,
-            acc.site === 'intl' ? 'www.codebuddy.ai' : 'www.codebuddy.cn',
-            { site: acc.site, fetchImpl: activeFetchImpl ?? undefined, uid: acc.uid }
-          )
-          await saveQueryToken(orca, profilesRoot, acc.id, renewed.accessToken)
-          if (renewed.refreshToken) {
-            await saveRefreshToken(orca, profilesRoot, acc.id, renewed.refreshToken)
-          }
-          info = await fetchAccountCredits(renewed.accessToken, acc.site, {
-            fetchImpl: activeFetchImpl ?? undefined
-          })
-        } catch (err) {
-          orca.log(`token auto-refresh failed for ${acc.id}: ${String(err)}`)
-        }
+      const renewal = await renewAccountToken(orca, acc.id, token)
+      if (renewal.status === 'deleted') {
+        continue
+      }
+      if (renewal.status === 'renewed' || (renewal.status === 'stale' && renewal.accessToken)) {
+        accountGen = renewal.generation
+        info = await fetchAccountCredits(renewal.accessToken, renewal.site, {
+          fetchImpl: activeFetchImpl ?? undefined
+        })
+      } else if (renewal.status === 'failed') {
+        orca.log(`token auto-refresh failed for ${acc.id}: ${String(renewal.error)}`)
       }
     }
 
     if (info.status === 'ok') okCount += 1
-    accounts[idx] = { ...accounts[idx], hasQueryToken: true, credits: info }
+    await commitAccountCredits(orca, acc.id, accountGen, {
+      hasQueryToken: true,
+      credits: info
+    })
   }
 
-  await writeAccounts(orca, accounts)
   let state = await broadcastState(orca)
   let autoSwitchedToLabel: string | null = null
 
@@ -807,6 +1220,8 @@ async function manualCheckinAccount(
 
   const settings = await readSettings(orca)
   const profilesRoot = resolveProfilesRoot(activeFsEnv, settings.profilesDir)
+  await syncLiveAuthFileToMatchingAccount(orca, settings, profilesRoot)
+
   const accounts = await readAccounts(orca)
   const idx = accounts.findIndex((a) => a.id === accountId)
   if (idx < 0) {
@@ -839,20 +1254,21 @@ async function manualCheckinAccount(
       })
     } catch (err) {
       if (err instanceof CheckinAuthError) {
-        const storedRefresh = await loadRefreshToken(orca, profilesRoot, acc.id)
-        if (!storedRefresh) throw err
-        const renewed = await refreshWorkBuddyOAuthToken(
-          token,
-          storedRefresh,
-          acc.site === 'intl' ? 'www.codebuddy.ai' : 'www.codebuddy.cn',
-          { site: acc.site, fetchImpl: activeFetchImpl ?? undefined, uid: acc.uid }
-        )
-        token = renewed.accessToken
-        await saveQueryToken(orca, profilesRoot, acc.id, renewed.accessToken)
-        if (renewed.refreshToken) {
-          await saveRefreshToken(orca, profilesRoot, acc.id, renewed.refreshToken)
+        const renewal = await renewAccountToken(orca, acc.id, token)
+        if (renewal.status === 'deleted') {
+          throw makeHostError('invalid_params', '找不到指定的账号。')
         }
-        outcome = await performSafeManualCheckin(token, acc.site, {
+        if (renewal.status === 'no-refresh-token') {
+          throw err
+        }
+        if (renewal.status === 'failed') {
+          throw renewal.error
+        }
+        if (!renewal.accessToken) {
+          throw err
+        }
+        token = renewal.accessToken
+        outcome = await performSafeManualCheckin(token, renewal.site, {
           fetchImpl: activeFetchImpl ?? undefined
         })
       } else {
@@ -861,17 +1277,22 @@ async function manualCheckinAccount(
     }
 
     lastManualCheckinAt = Date.now()
-    const freshAccounts = await readAccounts(orca)
-    const freshIdx = freshAccounts.findIndex((a) => a.id === accountId)
-    if (freshIdx >= 0 && (outcome.status === 'checked_in' || outcome.status === 'already_checked_in')) {
-      freshAccounts[freshIdx] = {
-        ...freshAccounts[freshIdx],
-        lastCheckinDate: today,
-        lastCheckinStreak: outcome.streakDays || freshAccounts[freshIdx].lastCheckinStreak || null,
-        updatedAt: Date.now()
+    await withStateLock(async () => {
+      const freshAccounts = await readAccounts(orca)
+      const freshIdx = freshAccounts.findIndex((a) => a.id === accountId)
+      if (
+        freshIdx >= 0 &&
+        (outcome.status === 'checked_in' || outcome.status === 'already_checked_in')
+      ) {
+        freshAccounts[freshIdx] = {
+          ...freshAccounts[freshIdx],
+          lastCheckinDate: today,
+          lastCheckinStreak: outcome.streakDays || freshAccounts[freshIdx].lastCheckinStreak || null,
+          updatedAt: Date.now()
+        }
+        await writeAccounts(orca, freshAccounts)
       }
-      await writeAccounts(orca, freshAccounts)
-    }
+    })
 
     // Refresh only this single account's credits right after a fresh check-in.
     let state: WorkBuddyStateSnapshot
@@ -932,10 +1353,14 @@ async function finalizeOAuthBinding(
 ): Promise<void> {
   const settings = await readSettings(orca)
   const profilesRoot = resolveProfilesRoot(activeFsEnv, settings.profilesDir)
-  const accounts = await readAccounts(orca)
   const site: WorkBuddySite =
     session.site === 'intl' ? 'intl' : detectSiteFromEndpoint(tokenSet.domain)
   const now = Date.now()
+
+  // Fetch credits outside the state lock to keep storage commits atomic and fast.
+  const credits = await fetchAccountCredits(tokenSet.accessToken, site, {
+    fetchImpl: activeFetchImpl ?? undefined
+  })
 
   // Default in Orca: always build and write the official CodeBuddy CLI session so
   // Orca native CodeBuddy Chat works immediately without running `codebuddy` manually!
@@ -945,97 +1370,100 @@ async function finalizeOAuthBinding(
   const cliBase64 = cliBuf.toString('base64')
   const cliHash = (await import('node:crypto')).createHash('sha256').update(cliBuf).digest('hex')
 
-  writeAuthFileAtomically(cliAuthPath, cliBase64)
-  syncCodeBuddyCliEndpoint(activeFsEnv, site)
+  const boundAccount = await withStateLock(async () => {
+    // Preserve any CLI-refreshed tokens on disk for the outgoing account before overwriting.
+    await syncLiveAuthFileToMatchingAccountUnlocked(orca, settings, profilesRoot)
 
-  if (settings.syncWorkBuddyDesktop) {
-    const desktopSyncPath = resolveWorkBuddyDesktopSyncPath(activeFsEnv)
-    const sanitized = buildDesktopSyncPayload(cliBase64)
-    if (sanitized && desktopSyncPath !== cliAuthPath) {
-      writeAuthFileAtomically(desktopSyncPath, sanitized)
-    }
-  }
+    writeAuthFileAtomically(cliAuthPath, cliBase64)
+    syncCodeBuddyCliEndpoint(activeFsEnv, site)
 
-  // Match explicit targetAccountId first, then existing account by UID.
-  let idx = session.targetAccountId
-    ? accounts.findIndex((a) => a.id === session.targetAccountId)
-    : -1
-  if (idx < 0) {
-    idx = accounts.findIndex((a) => a.uid && a.uid === profile.uid)
-  }
+    if (settings.syncWorkBuddyDesktop) {
+      const desktopSyncPath = resolveWorkBuddyDesktopSyncPath(activeFsEnv)
+      const sanitized = buildDesktopSyncPayload(cliBase64)
+      if (sanitized && desktopSyncPath !== cliAuthPath) {
+        writeAuthFileAtomically(desktopSyncPath, sanitized)
+      }
+    }
 
-  let boundAccount: SnapshotAccount
-  if (idx >= 0) {
-    const prev = accounts[idx]
-    const storageKind = await saveSnapshotPayload(orca, profilesRoot, prev.id, cliBase64)
-    await saveQueryToken(orca, profilesRoot, prev.id, tokenSet.accessToken)
-    if (tokenSet.refreshToken) {
-      await saveRefreshToken(orca, profilesRoot, prev.id, tokenSet.refreshToken)
+    const accounts = await readAccounts(orca)
+    // Match explicit targetAccountId first, then existing account by UID.
+    let idx = session.targetAccountId
+      ? accounts.findIndex((a) => a.id === session.targetAccountId)
+      : -1
+    if (idx < 0) {
+      idx = accounts.findIndex((a) => a.uid && a.uid === profile.uid)
     }
-    const credits = await fetchAccountCredits(tokenSet.accessToken, site, {
-      fetchImpl: activeFetchImpl ?? undefined
-    })
-    const autoLabel =
-      prev.label.startsWith('UID ') || prev.label.startsWith('WorkBuddy 账号')
-        ? profile.nickname || profile.email || prev.label
-        : prev.label
-    boundAccount = {
-      ...prev,
-      label: autoLabel,
-      uid: profile.uid,
-      nickname: profile.nickname ?? prev.nickname,
-      email: profile.email ?? prev.email,
-      enterprise: profile.enterpriseName ?? prev.enterprise,
-      site,
-      hasQueryToken: true,
-      encrypted: false,
-      authFilePath: cliAuthPath,
-      contentHash: cliHash,
-      storageKind,
-      credits,
-      updatedAt: now,
-      lastUsedAt: now
-    }
-    accounts[idx] = boundAccount
-  } else {
-    const id = randomUUID()
-    const storageKind = await saveSnapshotPayload(orca, profilesRoot, id, cliBase64)
-    await saveQueryToken(orca, profilesRoot, id, tokenSet.accessToken)
-    if (tokenSet.refreshToken) {
-      await saveRefreshToken(orca, profilesRoot, id, tokenSet.refreshToken)
-    }
-    const credits = await fetchAccountCredits(tokenSet.accessToken, site, {
-      fetchImpl: activeFetchImpl ?? undefined
-    })
 
-    boundAccount = {
-      id,
-      label: profile.nickname || profile.email || `UID ${profile.uid.slice(0, 10)}`,
-      note: '',
-      uid: profile.uid,
-      nickname: profile.nickname,
-      email: profile.email,
-      phone: null,
-      enterprise: profile.enterpriseName,
-      site,
-      hasQueryToken: true,
-      encrypted: false,
-      authFilePath: cliAuthPath,
-      contentHash: cliHash,
-      storageKind,
-      capturedAt: now,
-      updatedAt: now,
-      lastUsedAt: now,
-      credits
-    }
-    accounts.unshift(boundAccount)
-  }
+    let bound: SnapshotAccount
+    if (idx >= 0) {
+      const prev = accounts[idx]
+      const storageKind = await saveSnapshotPayload(orca, profilesRoot, prev.id, cliBase64)
+      await saveQueryToken(orca, profilesRoot, prev.id, tokenSet.accessToken)
+      if (tokenSet.refreshToken) {
+        await saveRefreshToken(orca, profilesRoot, prev.id, tokenSet.refreshToken)
+      }
+      const autoLabel =
+        prev.label.startsWith('UID ') || prev.label.startsWith('WorkBuddy 账号')
+          ? profile.nickname || profile.email || prev.label
+          : prev.label
+      bound = {
+        ...prev,
+        label: autoLabel,
+        uid: profile.uid,
+        nickname: profile.nickname ?? prev.nickname,
+        email: profile.email ?? prev.email,
+        enterprise: profile.enterpriseName ?? prev.enterprise,
+        site,
+        hasQueryToken: true,
+        encrypted: false,
+        authFilePath: cliAuthPath,
+        contentHash: cliHash,
+        storageKind,
+        credits,
+        updatedAt: now,
+        lastUsedAt: now
+      }
+      accounts[idx] = bound
+    } else {
+      const id = randomUUID()
+      const storageKind = await saveSnapshotPayload(orca, profilesRoot, id, cliBase64)
+      await saveQueryToken(orca, profilesRoot, id, tokenSet.accessToken)
+      if (tokenSet.refreshToken) {
+        await saveRefreshToken(orca, profilesRoot, id, tokenSet.refreshToken)
+      }
 
-  await writeAccounts(orca, accounts)
-  await writeActiveAccountId(orca, boundAccount.id)
-  if (activeOAuth?.session.state === session.state) {
-    activeOAuth = null
-  }
+      bound = {
+        id,
+        label: profile.nickname || profile.email || `UID ${profile.uid.slice(0, 10)}`,
+        note: '',
+        uid: profile.uid,
+        nickname: profile.nickname,
+        email: profile.email,
+        phone: null,
+        enterprise: profile.enterpriseName,
+        site,
+        hasQueryToken: true,
+        encrypted: false,
+        authFilePath: cliAuthPath,
+        contentHash: cliHash,
+        storageKind,
+        capturedAt: now,
+        updatedAt: now,
+        lastUsedAt: now,
+        credits
+      }
+      accounts.unshift(bound)
+    }
+
+    await writeAccounts(orca, accounts)
+    await writeActiveAccountId(orca, bound.id)
+    bumpAccountGeneration(bound.id)
+    if (activeOAuth?.session.state === session.state) {
+      activeOAuth = null
+    }
+    return bound
+  })
+
   await broadcastState(orca)
   const creditsHint =
     boundAccount.credits?.status === 'ok'
@@ -1151,46 +1579,60 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('wb.token.set', async ({ accountId, token, site }) => {
     const settings = await readSettings(orca)
     const profilesRoot = resolveProfilesRoot(activeFsEnv, settings.profilesDir)
-    const accounts = await readAccounts(orca)
-    const idx = accounts.findIndex((a) => a.id === accountId)
-    if (idx < 0) {
-      throw makeHostError('invalid_params', '找不到指定的账号。')
-    }
-
     const cleaned = cleanBearerToken(token)
-    const nextSite: WorkBuddySite = site === 'intl' ? 'intl' : site === 'cn' ? 'cn' : accounts[idx].site
 
-    if (!cleaned) {
-      await deleteQueryToken(orca, profilesRoot, accountId)
-      await deleteRefreshToken(orca, profilesRoot, accountId)
+    const prepared = await withStateLock(async () => {
+      const accounts = await readAccounts(orca)
+      const idx = accounts.findIndex((a) => a.id === accountId)
+      if (idx < 0) {
+        throw makeHostError('invalid_params', '找不到指定的账号。')
+      }
+      const nextSite: WorkBuddySite =
+        site === 'intl' ? 'intl' : site === 'cn' ? 'cn' : accounts[idx].site
+
+      if (!cleaned) {
+        await deleteQueryToken(orca, profilesRoot, accountId)
+        await deleteRefreshToken(orca, profilesRoot, accountId)
+        accounts[idx] = {
+          ...accounts[idx],
+          site: nextSite,
+          hasQueryToken: false,
+          credits: null,
+          updatedAt: Date.now()
+        }
+        await writeAccounts(orca, accounts)
+        bumpAccountGeneration(accountId)
+        return { cleared: true as const, label: accounts[idx].label, nextSite, generation: 0 }
+      }
+
+      await saveQueryToken(orca, profilesRoot, accountId, cleaned)
       accounts[idx] = {
         ...accounts[idx],
         site: nextSite,
-        hasQueryToken: false,
-        credits: null,
+        hasQueryToken: true,
         updatedAt: Date.now()
       }
       await writeAccounts(orca, accounts)
+      const generation = bumpAccountGeneration(accountId)
+      return { cleared: false as const, label: accounts[idx].label, nextSite, generation }
+    })
+
+    if (prepared.cleared) {
       const state = await broadcastState(orca)
-      return { state, message: `已清除「${accounts[idx].label}」的查余额 Token` }
+      return { state, message: `已清除「${prepared.label}」的查余额 Token` }
     }
 
-    await saveQueryToken(orca, profilesRoot, accountId, cleaned)
-    const info = await fetchAccountCredits(cleaned, nextSite, {
+    const info = await fetchAccountCredits(cleaned, prepared.nextSite, {
       fetchImpl: activeFetchImpl ?? undefined
     })
-    accounts[idx] = {
-      ...accounts[idx],
-      site: nextSite,
+    await commitAccountCredits(orca, accountId, prepared.generation, {
       hasQueryToken: true,
-      credits: info,
-      updatedAt: Date.now()
-    }
-    await writeAccounts(orca, accounts)
+      credits: info
+    })
     const state = await broadcastState(orca)
     const message =
       info.status === 'ok'
-        ? `已绑定「${accounts[idx].label}」Token，当前剩余 ${info.remainingCredits} 积分`
+        ? `已绑定「${prepared.label}」Token，当前剩余 ${info.remainingCredits} 积分`
         : `已保存 Token，但查询返回：${info.error || info.status}`
     return { state, message }
   })
@@ -1254,18 +1696,20 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (!trimmed) {
       throw makeHostError('invalid_params', '账号名称不能为空。')
     }
-    const accounts = await readAccounts(orca)
-    const idx = accounts.findIndex((a) => a.id === accountId)
-    if (idx < 0) {
-      throw makeHostError('invalid_params', '找不到指定的账号。')
-    }
-    accounts[idx] = {
-      ...accounts[idx],
-      label: trimmed,
-      note: note !== undefined ? note.trim() : accounts[idx].note,
-      updatedAt: Date.now()
-    }
-    await writeAccounts(orca, accounts)
+    await withStateLock(async () => {
+      const accounts = await readAccounts(orca)
+      const idx = accounts.findIndex((a) => a.id === accountId)
+      if (idx < 0) {
+        throw makeHostError('invalid_params', '找不到指定的账号。')
+      }
+      accounts[idx] = {
+        ...accounts[idx],
+        label: trimmed,
+        note: note !== undefined ? note.trim() : accounts[idx].note,
+        updatedAt: Date.now()
+      }
+      await writeAccounts(orca, accounts)
+    })
     const state = await broadcastState(orca)
     return { state, message: `已更新账号名称为「${trimmed}」` }
   })
@@ -1273,19 +1717,23 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('wb.delete', async ({ accountId }) => {
     const settings = await readSettings(orca)
     const profilesRoot = resolveProfilesRoot(activeFsEnv, settings.profilesDir)
-    const accounts = await readAccounts(orca)
-    const target = accounts.find((a) => a.id === accountId)
-    if (!target) {
-      throw makeHostError('invalid_params', '找不到指定的账号。')
-    }
-    const next = accounts.filter((a) => a.id !== accountId)
-    await writeAccounts(orca, next)
-    await deleteSnapshotPayload(orca, profilesRoot, accountId)
-    await deleteQueryToken(orca, profilesRoot, accountId)
-    await deleteRefreshToken(orca, profilesRoot, accountId)
-    if ((await readActiveAccountId(orca)) === accountId) {
-      await writeActiveAccountId(orca, null)
-    }
+    const target = await withStateLock(async () => {
+      const accounts = await readAccounts(orca)
+      const found = accounts.find((a) => a.id === accountId)
+      if (!found) {
+        throw makeHostError('invalid_params', '找不到指定的账号。')
+      }
+      bumpAccountGeneration(accountId)
+      const next = accounts.filter((a) => a.id !== accountId)
+      await writeAccounts(orca, next)
+      await deleteSnapshotPayload(orca, profilesRoot, accountId)
+      await deleteQueryToken(orca, profilesRoot, accountId)
+      await deleteRefreshToken(orca, profilesRoot, accountId)
+      if ((await readActiveAccountId(orca)) === accountId) {
+        await writeActiveAccountId(orca, null)
+      }
+      return found
+    })
     const state = await broadcastState(orca)
     return { state, message: `已删除账号快照「${target.label}」` }
   })
@@ -1296,6 +1744,7 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   orca.panels.handle('wb.prepareNewLogin', async (input) => {
     const settings = await readSettings(orca)
+    const profilesRoot = resolveProfilesRoot(activeFsEnv, settings.profilesDir)
     const auth = resolveAuthFilePath(activeFsEnv, settings.authFilePath)
     const bin = resolveBinaryPath(activeFsEnv, settings.binaryPath)
     if (isWorkBuddyRunningDefault(activeFsEnv, bin.binaryPath)) {
@@ -1304,8 +1753,12 @@ export default function activate(orca: OrcaWorkerApi): void {
         await sleep(600)
       }
     }
-    const { backupPath } = clearAuthFileWithBackup(auth.authFilePath)
-    await writeActiveAccountId(orca, null)
+    const { backupPath } = await withStateLock(async () => {
+      await syncLiveAuthFileToMatchingAccountUnlocked(orca, settings, profilesRoot)
+      const cleared = clearAuthFileWithBackup(auth.authFilePath)
+      await writeActiveAccountId(orca, null)
+      return cleared
+    })
 
     if ((input?.launchAfter ?? true) && bin.installed && bin.binaryPath) {
       launchWorkBuddyDefault(activeFsEnv, bin.binaryPath)
